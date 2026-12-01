@@ -46,7 +46,7 @@
 3. **Debian Rootfs 与 Boot 镜像脚本 (`rootfs/`)**
    * 编写 `rootfs/pack-bootimg.sh`：按 Pixel 3 精确偏移和 4096 pagesize 打包 `boot.img`，cmdline 使用 `root=LABEL=DEBIAN_ROOT` 自动定位根分区（兼容刷入 `userdata` 或 `system`）。
    * 编写 `rootfs/build-rootfs.sh`：用 `mmdebstrap` 构建纯 Debian `trixie` arm64 rootfs，安装高通主线组件、`droid-juicer`、zram 与 USB NCM 网卡救急服务，装入自编内核 `.deb` 生成 `initrd.img`，输出 `boot.img` 与 4K 块大小 Android sparse 镜像（`.simg.zst`）。
-   * 编写 `rootfs/overlay/`：预置 `zramswap`（zstd 50%）与 `blueline-usb-gadget.service`（USB 网卡 IP `172.16.42.1/24`）。
+   * 编写 `rootfs/overlay/`：预置 `zramswap`（zstd 50%）、`blueline-usb-gadget.service`（USB 网卡 IP `172.16.42.1/24`）以及 `blueline-resize-rootfs.service`（首次开机自动在线扩容 ext4 填满整个 `userdata` 分区）。
 
 4. **CI 工作流配置 (`.github/workflows/build.yml`)**
    * 设计两阶段流水线：`build-kernel` -> `build-image`，产物自动通过 GitHub Actions Artifacts 上传，支持 `workflow_dispatch` 手动选择内核 tag、Debian 版本和桌面 profile。

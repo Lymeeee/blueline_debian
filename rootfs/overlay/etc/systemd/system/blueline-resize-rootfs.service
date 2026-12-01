@@ -1,0 +1,12 @@
+[Unit]
+Description=Expand Debian rootfs to fill userdata partition on first boot
+After=local-fs.target
+ConditionPathExists=!/var/lib/blueline-rootfs-resized
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash -ec 'DEV=$(findmnt -n -o SOURCE /); resize2fs "$DEV" && touch /var/lib/blueline-rootfs-resized'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

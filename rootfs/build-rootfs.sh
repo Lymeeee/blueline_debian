@@ -170,6 +170,7 @@ systemctl enable ssh || true
 systemctl enable NetworkManager || true
 systemctl enable zramswap || true
 systemctl enable blueline-usb-gadget.service || true
+systemctl enable blueline-resize-rootfs.service || true
 systemctl enable droid-juicer.service || true
 systemctl enable rmtfs.service || true
 systemctl enable pd-mapper.service || true

@@ -39,6 +39,7 @@ fastboot reboot
 ```
 
 * 首次启动后 `droid-juicer` 会自动挂载原厂 `vendor`/`modem` 提取固件并自动重启一次。
+* 首次启动后 `blueline-resize-rootfs.service` 会自动在线扩容 ext4 填满整个 `userdata` 分区，无需手动 `resize2fs`。
 * 默认账户：`debian` / `debian`（`root` 密码同为 `debian`，进系统后请修改）。
 * USB 网卡救急：插上电脑会虚拟出一个 USB NCM 网卡，手机端 IP 为 `172.16.42.1/24`（电脑端手动配 `172.16.42.2/24` 即可 `ssh debian@172.16.42.1`）。
 
