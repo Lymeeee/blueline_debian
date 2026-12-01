@@ -32,8 +32,6 @@ export LLVM=1
 export CROSS_COMPILE=aarch64-linux-gnu-
 export KBUILD_BUILD_USER=blueline-ci
 export KBUILD_BUILD_HOST=github-actions
-export KDEB_PKGVERSION="${KDEB_PKGVERSION:-1}"
-export DEB_BUILD_OPTIONS="noddebs nocheck parallel=$(nproc)"
 
 make olddefconfig
 # Ensure localversion is clean and debug/BTF stays disabled for fast CI builds
@@ -50,16 +48,67 @@ grep -E 'CONFIG_DEBUG_INFO' .config || true
 echo "==> Building Image.gz, modules, and blueline DTB in parallel..."
 make -j"$(nproc)" Image.gz modules qcom/sdm845-google-blueline.dtb
 
-echo "==> Packaging Debian kernel .deb packages..."
-make -j"$(nproc)" DPKG_FLAGS="-d -j$(nproc)" bindeb-pkg
+KREL="$(cat include/config/kernel.release)"
+PKG_NAME="linux-image-${KREL}"
+PKG_DIR="${WORK_DIR}/pkg-${PKG_NAME}"
+rm -rf "${PKG_DIR}"
+mkdir -p "${PKG_DIR}/DEBIAN" "${PKG_DIR}/boot/dtbs/${KREL}/qcom"
 
-echo "==> Collecting build artifacts into ${OUT_DIR}..."
+echo "==> Installing kernel, DTB, and stripped modules into ${PKG_DIR}..."
+install -Dm644 arch/arm64/boot/Image.gz "${PKG_DIR}/boot/vmlinuz-${KREL}"
+install -Dm644 System.map "${PKG_DIR}/boot/System.map-${KREL}"
+install -Dm644 .config "${PKG_DIR}/boot/config-${KREL}"
+install -Dm644 arch/arm64/boot/dts/qcom/sdm845-google-blueline.dtb \
+  "${PKG_DIR}/boot/dtbs/${KREL}/qcom/sdm845-google-blueline.dtb"
+
+make -j"$(nproc)" modules_install \
+  INSTALL_MOD_PATH="${PKG_DIR}/usr" \
+  INSTALL_MOD_STRIP=1
+
+# Remove dangling build/source symlinks pointing to CI build tree
+rm -f "${PKG_DIR}/usr/lib/modules/${KREL}/build" "${PKG_DIR}/usr/lib/modules/${KREL}/source"
+
+cat > "${PKG_DIR}/DEBIAN/control" <<EOF
+Package: ${PKG_NAME}
+Version: 1
+Section: kernel
+Priority: optional
+Architecture: arm64
+Maintainer: blueline-ci <blueline-ci@github-actions>
+Provides: linux-image
+Description: Mainline sdm845 Linux kernel (${KREL}) for Google Pixel 3 (blueline)
+ Built from sdm845-mainline/linux (${KERNEL_TAG}) for Debian arm64.
+EOF
+
+cat > "${PKG_DIR}/DEBIAN/postinst" <<EOF
+#!/bin/sh
+set -e
+depmod -a "${KREL}" || true
+if command -v update-initramfs >/dev/null 2>&1; then
+  update-initramfs -c -k "${KREL}" || update-initramfs -u -k "${KREL}"
+fi
+exit 0
+EOF
+chmod 0755 "${PKG_DIR}/DEBIAN/postinst"
+
+cat > "${PKG_DIR}/DEBIAN/postrm" <<EOF
+#!/bin/sh
+set -e
+if [ "\$1" = "purge" ] || [ "\$1" = "remove" ]; then
+  if command -v update-initramfs >/dev/null 2>&1; then
+    update-initramfs -d -k "${KREL}" || true
+  fi
+fi
+exit 0
+EOF
+chmod 0755 "${PKG_DIR}/DEBIAN/postrm"
+
+echo "==> Building ${PKG_NAME}_1_arm64.deb with dpkg-deb..."
+dpkg-deb --root-owner-group --build "${PKG_DIR}" "${OUT_DIR}/${PKG_NAME}_1_arm64.deb"
+
+echo "==> Collecting kernel artifacts into ${OUT_DIR}..."
 cp -v arch/arm64/boot/Image.gz "${OUT_DIR}/Image.gz"
 cp -v arch/arm64/boot/dts/qcom/sdm845-google-blueline.dtb "${OUT_DIR}/sdm845-google-blueline.dtb"
 cp -v include/config/kernel.release "${OUT_DIR}/kernel.release"
-
-# Collect generated .deb files (exclude dbg packages if any)
-find "${WORK_DIR}" -maxdepth 1 -type f -name 'linux-image-*.deb' ! -name '*-dbg_*.deb' -exec cp -v {} "${OUT_DIR}/" \;
-find "${WORK_DIR}" -maxdepth 1 -type f -name 'linux-headers-*.deb' -exec cp -v {} "${OUT_DIR}/" \;
 
 ls -lh "${OUT_DIR}"
