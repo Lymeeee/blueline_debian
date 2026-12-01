@@ -36,10 +36,16 @@ export KDEB_PKGVERSION="${KDEB_PKGVERSION:-1}"
 export DEB_BUILD_OPTIONS="noddebs nocheck parallel=$(nproc)"
 
 make olddefconfig
-# Ensure localversion is clean and predictable
+# Ensure localversion is clean and debug/BTF stays disabled for fast CI builds
 ./scripts/config --set-str LOCALVERSION "-blueline"
 ./scripts/config --disable LOCALVERSION_AUTO
+./scripts/config --enable DEBUG_INFO_NONE
+./scripts/config --disable DEBUG_INFO
+./scripts/config --disable DEBUG_INFO_DWARF5
+./scripts/config --disable DEBUG_INFO_BTF
+./scripts/config --disable DEBUG_INFO_BTF_MODULES
 make olddefconfig
+grep -E 'CONFIG_DEBUG_INFO' .config || true
 
 echo "==> Building Image.gz, modules, and blueline DTB in parallel..."
 make -j"$(nproc)" Image.gz modules qcom/sdm845-google-blueline.dtb

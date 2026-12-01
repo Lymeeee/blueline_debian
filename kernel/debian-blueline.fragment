@@ -13,7 +13,10 @@ CONFIG_F2FS_FS=y
 CONFIG_VFAT_FS=y
 CONFIG_NLS_CODEPAGE_437=y
 CONFIG_NLS_ISO8859_1=y
-# Avoid huge debug/BTF payloads during CI bindeb-pkg builds
+# Avoid huge debug/BTF payloads and slow pahole BTF generation during CI builds
+CONFIG_DEBUG_INFO_NONE=y
 # CONFIG_DEBUG_INFO is not set
-# CONFIG_DEBUG_INFO_BTF is not set
+# CONFIG_DEBUG_INFO_DWARF5 is not set
 # CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT is not set
+# CONFIG_DEBUG_INFO_BTF is not set
+# CONFIG_DEBUG_INFO_BTF_MODULES is not set
