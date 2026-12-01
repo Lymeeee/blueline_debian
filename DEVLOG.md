@@ -50,4 +50,4 @@
 
 4. **CI 工作流配置 (`.github/workflows/build.yml`)**
    * 设计两阶段流水线：`build-kernel` -> `build-image`，产物自动通过 GitHub Actions Artifacts 上传，支持 `workflow_dispatch` 手动选择内核 tag、Debian 版本和桌面 profile。
-   * **修复首轮 CI 问题**：首轮 `sdm845-7.1-rc1-r0` 内核主体与 DTB 一次编译通过，但在 `bindeb-pkg` 阶段触发 `dpkg-checkbuilddeps` 跨架构依赖检查报错（`libssl-dev` 等）。已在 `kernel/build-kernel.sh` 中增加 `DPKG_FLAGS=-d` 并在 CI 中补齐 `build-essential`、`libdw-dev`。
+   * **修复首轮 CI 问题**：首轮 `sdm845-7.1-rc1-r0` 内核主体与 DTB 一次编译通过，但在 `bindeb-pkg` 阶段触发 `dpkg-checkbuilddeps` 跨架构依赖检查报错（`libssl-dev` 等）。已在 `kernel/build-kernel.sh` 中增加 `DPKG_FLAGS="-d -j$(nproc)"` 并在 CI 中补齐 `build-essential`、`libdw-dev`；同时提前用 `make -j$(nproc) Image.gz modules qcom/sdm845-google-blueline.dtb` 全核编译 997 个模块，避免 `bindeb-pkg` 默认 `-j1` 单核慢爬。
