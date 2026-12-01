@@ -1,0 +1,52 @@
+# 开发与决策日志 (DEVLOG)
+
+本文件记录 `blueline_debian` 项目的技术调研结论、架构决策、已执行步骤及思考过程。
+
+---
+
+## 1. 背景调研与路线决策
+
+### 1.1 Nura (原 postmarketOS) 对 Google Pixel 3 (`google-blueline`) 的现状
+* SoC：Qualcomm Snapdragon 845 (SDM845)，4GB RAM，UFS 4K 扇区存储，A/B 分区布局。
+* Nura Wiki 页面核心价值在于已经验证跑通的硬件底子：
+  * 内核：`linux-postmarketos-qcom-sdm845`（上游为 `gitlab.com/sdm845-mainline/linux`，当前 pmaports 追踪 tag 为 `sdm845-7.1-rc1-r0`）。
+  * 引导参数（直接取自 `pmaports/device/testing/device-google-blueline/deviceinfo`）：
+    * `pagesize=4096`
+    * `base=0x00000000`, `kernel_offset=0x00008000`, `ramdisk_offset=0x01000000`, `second_offset=0x00000000`, `tags_offset=0x00000100`
+    * `dtb=qcom/sdm845-google-blueline`（采用 `append_dtb=true`，即 `cat Image.gz dtb > Image.gz-dtb`）
+    * `rootfs_image_sector_size=4096`（UFS 必须用 4K 块大小建 ext4 和 sparse image）
+
+### 1.2 为什么选择「纯 Debian 主线 (`trixie`) + `sdm845-mainline` 内核」？
+* **不选 Fedora / Arch ARM**：高通主线用户态组件（`droid-juicer`、`rmtfs`、`pd-mapper`、`tqftpserv`、`qrtr-tools`、`qbootctl`）已由 DebianOnMobile 团队直接打入 **Debian 官方主线仓库**，纯 Debian 开箱即用程度最高；Fedora 的 SELinux/BLS 与 Android `boot.img` 冲突最大，Arch ARM 需要手动从 AUR 维护高通服务。
+* **不直接用 Debian 官方 `linux-image-arm64`**：虽然官方内核已包含 `sdm845-google-blueline.dtb`，但缺少 `sdm845-mainline` 的 out-of-tree 补丁且 Kconfig 偏服务器通用配置，外设支持会比 Nura 少一截。
+* **折中方案优势**：100% 纯 Debian 官方 rootfs（不沾 Mobian 源、不沾 Alpine musl），只把 `sdm845-mainline` 内核编成 `.deb` 装进去，既干净又保留全部已修通硬件，后续想改 DTS/内核驱动做逆向也直接在这个仓库的 CI 里改即可。
+
+### 1.3 关于 4GB 内存与 GNOME 桌面的考量
+* Pixel 3 只有 **4GB 物理内存**：
+  * 完整桌面版 **GNOME Shell** 开机即占 ~1.2-1.5GB，再开浏览器极易 OOM，且 5.5 寸竖屏交互不如移动壳顺手。
+  * **Phosh**（同属 GNOME/GTK 生态，基于 wlroots/phoc）开机约 500-700MB，应用与 GNOME 通用，触控友好。
+* **应对策略**：
+  1. 在内核与用户态默认启用 **`zram-tools`（zstd，50% 内存 = 2GB zram swap）**，缓解 4GB 内存压力。
+  2. 在 CI 中将桌面做成可切换的 `profile`（`phosh` / `cli` / `sway` / `gnome`），默认跑 `phosh`，用户可随时一键编出完整 `gnome` 或纯 `cli` 镜像对比。
+
+---
+
+## 2. 已完成操作记录
+
+1. **环境检查与仓库创建**
+   * 确认 `gh` CLI 已登录 GitHub 账号 `Lymeeee`（具备 `repo` 与 `workflow` 权限）。
+   * 创建公开仓库：`https://github.com/Lymeeee/blueline_debian`。
+   * 在 `/home/lyme/blueline_mainline` 初始化 git（分支 `main`）并关联 `origin`。
+
+2. **内核配置与构建脚本 (`kernel/`)**
+   * 从 pmaports 拉取 `config-postmarketos-qcom-sdm845.aarch64`（9674 行）作为基线配置，确认已包含 `CONFIG_ZRAM=y`（zstd）、`CONFIG_EXT4_FS=y`、`CONFIG_EROFS_FS=m`、`CONFIG_USB_CONFIGFS_NCM=y`、`CONFIG_CGROUPS=y` 等。
+   * 新增 `kernel/debian-blueline.fragment`：补充 `CONFIG_EROFS_FS=y`、`CONFIG_F2FS_FS=y`、`CONFIG_AUTOFS_FS=y`，并关闭 `DEBUG_INFO`/`DEBUG_INFO_BTF` 防止 CI 编 `bindeb-pkg` 时内存和包体暴涨。
+   * 编写 `kernel/build-kernel.sh`：拉取 `sdm845-mainline/linux` 指定 tag，使用 `LLVM=1 ARCH=arm64` 交叉编译出 `Image.gz`、`sdm845-google-blueline.dtb` 及标准 `linux-image-*.deb` / `linux-headers-*.deb`。
+
+3. **Debian Rootfs 与 Boot 镜像脚本 (`rootfs/`)**
+   * 编写 `rootfs/pack-bootimg.sh`：按 Pixel 3 精确偏移和 4096 pagesize 打包 `boot.img`，cmdline 使用 `root=LABEL=DEBIAN_ROOT` 自动定位根分区（兼容刷入 `userdata` 或 `system`）。
+   * 编写 `rootfs/build-rootfs.sh`：用 `mmdebstrap` 构建纯 Debian `trixie` arm64 rootfs，安装高通主线组件、`droid-juicer`、zram 与 USB NCM 网卡救急服务，装入自编内核 `.deb` 生成 `initrd.img`，输出 `boot.img` 与 4K 块大小 Android sparse 镜像（`.simg.zst`）。
+   * 编写 `rootfs/overlay/`：预置 `zramswap`（zstd 50%）与 `blueline-usb-gadget.service`（USB 网卡 IP `172.16.42.1/24`）。
+
+4. **CI 工作流配置 (`.github/workflows/build.yml`)**
+   * 设计两阶段流水线：`build-kernel` -> `build-image`，产物自动通过 GitHub Actions Artifacts 上传，支持 `workflow_dispatch` 手动选择内核 tag、Debian 版本和桌面 profile。

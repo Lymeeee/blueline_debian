@@ -1,0 +1,19 @@
+# Extra Kconfig tweaks for Debian trixie on Google Pixel 3 (blueline)
+# Keep systemd, zram, USB gadget networking, and Android partition mounting happy
+CONFIG_AUTOFS_FS=y
+CONFIG_DMIID=y
+CONFIG_TMPFS_POSIX_ACL=y
+CONFIG_TMPFS_XATTR=y
+CONFIG_ZRAM=y
+CONFIG_ZSMALLOC=y
+CONFIG_ZRAM_DEF_COMP_ZSTD=y
+CONFIG_EROFS_FS=y
+CONFIG_EXT4_FS=y
+CONFIG_F2FS_FS=y
+CONFIG_VFAT_FS=y
+CONFIG_NLS_CODEPAGE_437=y
+CONFIG_NLS_ISO8859_1=y
+# Avoid huge debug/BTF payloads during CI bindeb-pkg builds
+# CONFIG_DEBUG_INFO is not set
+# CONFIG_DEBUG_INFO_BTF is not set
+# CONFIG_DEBUG_INFO_DWARF_TOOLCHAIN_DEFAULT is not set

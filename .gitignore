@@ -1,0 +1,10 @@
+build/
+out/
+work/
+*.img
+*.simg
+*.deb
+*.tar.*
+*.zst
+*.gz
+.DS_Store

@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SUITE="${SUITE:-trixie}"
+PROFILE="${PROFILE:-phosh}"
+HOSTNAME_VAL="${HOSTNAME_VAL:-blueline}"
+DEFAULT_USER="${DEFAULT_USER:-debian}"
+DEFAULT_PASS="${DEFAULT_PASS:-debian}"
+DEBIAN_MIRROR="${DEBIAN_MIRROR:-http://deb.debian.org/debian}"
+IMAGE_SIZE_MB="${IMAGE_SIZE_MB:-4096}"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+KERNEL_OUT_DIR="${KERNEL_OUT_DIR:-${ROOT_DIR}/out/kernel}"
+WORK_DIR="${WORK_DIR:-${ROOT_DIR}/work/rootfs-${PROFILE}}"
+OUT_DIR="${OUT_DIR:-${ROOT_DIR}/out/images}"
+
+ROOTFS_DIR="${WORK_DIR}/rootfs"
+mkdir -p "${WORK_DIR}" "${OUT_DIR}"
+rm -rf "${ROOTFS_DIR}"
+
+# Base packages from pure Debian mainline (trixie)
+BASE_PKGS=(
+  systemd-sysv
+  initramfs-tools
+  udev
+  dbus
+  sudo
+  locales
+  openssh-server
+  network-manager
+  wpasupplicant
+  bluez
+  ca-certificates
+  curl
+  vim
+  nano
+  less
+  htop
+  iproute2
+  iputils-ping
+  parted
+  e2fsprogs
+  erofs-utils
+  dosfstools
+  zram-tools
+  alsa-utils
+  alsa-ucm-conf
+  qrtr-tools
+  rmtfs
+  protection-domain-mapper
+  tqftpserv
+  qbootctl
+  droid-juicer
+  firmware-qcom-soc
+)
+
+PROFILE_PKGS=()
+case "${PROFILE}" in
+  cli)
+    IMAGE_SIZE_MB="${IMAGE_SIZE_MB:-2048}"
+    ;;
+  phosh)
+    PROFILE_PKGS=(
+      phosh-core
+      phosh-plugins
+      squeekboard
+      gnome-terminal
+      firefox-esr
+      pipewire-audio
+      fonts-noto-cjk
+      fonts-dejavu
+    )
+    ;;
+  sway)
+    PROFILE_PKGS=(
+      sway
+      foot
+      waybar
+      wmenu
+      seatd
+      pipewire-audio
+      fonts-noto-cjk
+      fonts-dejavu
+    )
+    ;;
+  gnome)
+    IMAGE_SIZE_MB="${IMAGE_SIZE_MB:-6144}"
+    PROFILE_PKGS=(
+      gnome-core
+      gdm3
+      pipewire-audio
+      fonts-noto-cjk
+      fonts-dejavu
+    )
+    ;;
+  *)
+    echo "Unsupported PROFILE: ${PROFILE} (expected: cli | phosh | sway | gnome)" >&2
+    exit 1
+    ;;
+esac
+
+INCLUDE_LIST="$(IFS=,; echo "${BASE_PKGS[*]}${PROFILE_PKGS:+,${PROFILE_PKGS[*]}}")"
+
+echo "==> Bootstrapping pure Debian ${SUITE} (arm64, profile=${PROFILE})..."
+mmdebstrap \
+  --arch=arm64 \
+  --variant=minbase \
+  --components="main,contrib,non-free,non-free-firmware" \
+  --include="${INCLUDE_LIST}" \
+  "${SUITE}" \
+  "${ROOTFS_DIR}" \
+  "${DEBIAN_MIRROR}"
+
+echo "==> Applying overlay configuration..."
+cp -a "${SCRIPT_DIR}/overlay/." "${ROOTFS_DIR}/"
+chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-usb-gadget.sh"
+
+echo "${HOSTNAME_VAL}" > "${ROOTFS_DIR}/etc/hostname"
+cat > "${ROOTFS_DIR}/etc/hosts" <<EOF
+127.0.0.1 localhost
+127.0.1.1 ${HOSTNAME_VAL}
+::1 localhost ip6-localhost ip6-loopback
+EOF
+
+cat > "${ROOTFS_DIR}/etc/fstab" <<'EOF'
+LABEL=DEBIAN_ROOT / ext4 errors=remount-ro 0 1
+EOF
+
+# Ensure initramfs includes UFS/QCOM storage modules if built as modules
+cat >> "${ROOTFS_DIR}/etc/initramfs-tools/modules" <<'EOF'
+ufs_qcom
+phy_qcom_qmp_ufs
+sd_mod
+ext4
+EOF
+
+echo "==> Installing custom sdm845-mainline kernel .deb into rootfs..."
+KERNEL_DEB="$(find "${KERNEL_OUT_DIR}" -maxdepth 1 -type f -name 'linux-image-*.deb' ! -name '*-dbg_*.deb' | head -n1)"
+if [ -z "${KERNEL_DEB}" ]; then
+  echo "ERROR: No linux-image-*.deb found in ${KERNEL_OUT_DIR}" >&2
+  exit 1
+fi
+cp -v "${KERNEL_DEB}" "${ROOTFS_DIR}/tmp/kernel.deb"
+
+echo "==> Configuring users, services, and initramfs inside arm64 chroot..."
+chroot "${ROOTFS_DIR}" /usr/bin/env DEBIAN_FRONTEND=noninteractive bash -euxo pipefail <<EOF
+echo "en_US.UTF-8 UTF-8" > /etc/locale.gen
+locale-gen
+update-locale LANG=en_US.UTF-8
+
+if ! id -u "${DEFAULT_USER}" >/dev/null 2>&1; then
+  useradd -m -s /bin/bash -G sudo,video,audio,render,netdev,plugdev "${DEFAULT_USER}"
+fi
+echo "${DEFAULT_USER}:${DEFAULT_PASS}" | chpasswd
+echo "root:${DEFAULT_PASS}" | chpasswd
+
+# Allow SSH password login initially for USB/Wi-Fi bringup
+mkdir -p /etc/ssh/sshd_config.d
+cat > /etc/ssh/sshd_config.d/99-blueline-bringup.conf <<'SSHEOF'
+PasswordAuthentication yes
+PermitRootLogin yes
+SSHEOF
+
+dpkg -i /tmp/kernel.deb
+rm -f /tmp/kernel.deb
+
+# Enable Qualcomm mainline & bringup services
+systemctl enable ssh || true
+systemctl enable NetworkManager || true
+systemctl enable zramswap || true
+systemctl enable blueline-usb-gadget.service || true
+systemctl enable droid-juicer.service || true
+systemctl enable rmtfs.service || true
+systemctl enable pd-mapper.service || true
+systemctl enable tqftpserv.service || true
+
+# Clean apt cache to shrink image
+apt-get clean
+rm -rf /var/lib/apt/lists/*
+EOF
+
+INITRD_FILE="$(find "${ROOTFS_DIR}/boot" -maxdepth 1 -type f -name 'initrd.img-*' | sort -V | tail -n1)"
+if [ -z "${INITRD_FILE}" ]; then
+  echo "ERROR: No initrd.img-* generated in ${ROOTFS_DIR}/boot" >&2
+  exit 1
+fi
+echo "==> Using initramfs: ${INITRD_FILE}"
+
+echo "==> Packing Android boot.img..."
+BOOT_IMG="${OUT_DIR}/blueline-boot-${PROFILE}.img"
+bash "${SCRIPT_DIR}/pack-bootimg.sh" \
+  "${KERNEL_OUT_DIR}/Image.gz" \
+  "${KERNEL_OUT_DIR}/sdm845-google-blueline.dtb" \
+  "${INITRD_FILE}" \
+  "${BOOT_IMG}"
+
+echo "==> Building 4K-block ext4 rootfs image (${IMAGE_SIZE_MB}MB) and sparse image..."
+RAW_IMG="${WORK_DIR}/rootfs.raw.img"
+SPARSE_IMG="${WORK_DIR}/blueline-debian-${PROFILE}.simg"
+
+truncate -s "${IMAGE_SIZE_MB}M" "${RAW_IMG}"
+mke2fs -t ext4 -b 4096 -L DEBIAN_ROOT -d "${ROOTFS_DIR}" "${RAW_IMG}"
+img2simg "${RAW_IMG}" "${SPARSE_IMG}" 4096
+zstd -T0 -9 -f "${SPARSE_IMG}" -o "${OUT_DIR}/blueline-debian-${PROFILE}.simg.zst"
+
+rm -f "${RAW_IMG}" "${SPARSE_IMG}"
+ls -lh "${OUT_DIR}"

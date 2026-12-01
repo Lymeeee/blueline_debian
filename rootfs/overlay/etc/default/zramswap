@@ -1,0 +1,4 @@
+# zram configuration tuned for Google Pixel 3 (4GB RAM)
+ALGO=zstd
+PERCENT=50
+PRIORITY=100

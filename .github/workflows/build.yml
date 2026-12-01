@@ -1,0 +1,113 @@
+name: Build Debian for Pixel 3 (blueline)
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'README.md'
+      - 'DEVLOG.md'
+  workflow_dispatch:
+    inputs:
+      kernel_tag:
+        description: 'sdm845-mainline/linux git tag'
+        required: true
+        default: 'sdm845-7.1-rc1-r0'
+        type: string
+      debian_suite:
+        description: 'Debian suite'
+        required: true
+        default: 'trixie'
+        type: choice
+        options:
+          - trixie
+          - sid
+      profile:
+        description: 'Desktop/CLI profile (phosh recommended for 4GB RAM)'
+        required: true
+        default: 'phosh'
+        type: choice
+        options:
+          - phosh
+          - cli
+          - sway
+          - gnome
+
+env:
+  KERNEL_TAG: ${{ inputs.kernel_tag || 'sdm845-7.1-rc1-r0' }}
+  DEBIAN_SUITE: ${{ inputs.debian_suite || 'trixie' }}
+  PROFILE: ${{ inputs.profile || 'phosh' }}
+
+jobs:
+  build-kernel:
+    name: Build sdm845-mainline Kernel (${{ inputs.kernel_tag || 'sdm845-7.1-rc1-r0' }})
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install kernel cross-build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            bc bison flex libssl-dev libelf-dev pahole \
+            cpio xz-utils zstd dpkg-dev debhelper rsync kmod curl ca-certificates
+
+      - name: Build kernel Image.gz, blueline DTB, and .deb packages
+        env:
+          KERNEL_TAG: ${{ env.KERNEL_TAG }}
+        run: |
+          chmod +x kernel/build-kernel.sh
+          ./kernel/build-kernel.sh
+
+      - name: Upload kernel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: blueline-kernel-${{ env.KERNEL_TAG }}
+          path: out/kernel/*
+          retention-days: 14
+
+  build-image:
+    name: Build Debian ${{ inputs.debian_suite || 'trixie' }} (${{ inputs.profile || 'phosh' }})
+    needs: build-kernel
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download kernel artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: blueline-kernel-${{ env.KERNEL_TAG }}
+          path: out/kernel
+
+      - name: Install rootfs and bootimg build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            mmdebstrap \
+            qemu-user-static \
+            binfmt-support \
+            debian-archive-keyring \
+            mkbootimg \
+            android-sdk-libsparse-utils \
+            e2fsprogs \
+            zstd \
+            ca-certificates
+
+      - name: Build Debian rootfs, sparse image, and boot.img
+        env:
+          SUITE: ${{ env.DEBIAN_SUITE }}
+          PROFILE: ${{ env.PROFILE }}
+        run: |
+          chmod +x rootfs/build-rootfs.sh rootfs/pack-bootimg.sh
+          sudo -E ./rootfs/build-rootfs.sh
+
+      - name: Upload boot.img and rootfs sparse image
+        uses: actions/upload-artifact@v4
+        with:
+          name: blueline-debian-${{ env.DEBIAN_SUITE }}-${{ env.PROFILE }}
+          path: out/images/*
+          retention-days: 14
