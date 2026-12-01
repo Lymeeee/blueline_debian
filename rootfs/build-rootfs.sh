@@ -144,6 +144,19 @@ fi
 cp -v "${KERNEL_DEB}" "${ROOTFS_DIR}/tmp/kernel.deb"
 
 echo "==> Configuring users, services, and initramfs inside arm64 chroot..."
+cleanup_mounts() {
+  umount -lf "${ROOTFS_DIR}/dev/pts" 2>/dev/null || true
+  umount -lf "${ROOTFS_DIR}/dev" 2>/dev/null || true
+  umount -lf "${ROOTFS_DIR}/sys" 2>/dev/null || true
+  umount -lf "${ROOTFS_DIR}/proc" 2>/dev/null || true
+}
+trap cleanup_mounts EXIT
+
+mount --bind /proc "${ROOTFS_DIR}/proc"
+mount --bind /sys "${ROOTFS_DIR}/sys"
+mount --bind /dev "${ROOTFS_DIR}/dev"
+mount --bind /dev/pts "${ROOTFS_DIR}/dev/pts"
+
 chroot "${ROOTFS_DIR}" /usr/bin/env DEBIAN_FRONTEND=noninteractive bash -euxo pipefail <<EOF
 echo "en_US.UTF-8 UTF-8" > /etc/locale.gen
 locale-gen
@@ -180,6 +193,9 @@ systemctl enable tqftpserv.service || true
 apt-get clean
 rm -rf /var/lib/apt/lists/*
 EOF
+
+cleanup_mounts
+trap - EXIT
 
 INITRD_FILE="$(find "${ROOTFS_DIR}/boot" -maxdepth 1 -type f -name 'initrd.img-*' | sort -V | tail -n1)"
 if [ -z "${INITRD_FILE}" ]; then

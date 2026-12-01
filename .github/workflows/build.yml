@@ -32,6 +32,15 @@ on:
           - cli
           - sway
           - gnome
+      reuse_kernel_run_id:
+        description: 'Optional: GitHub Actions run ID to reuse already-built kernel artifact (skips kernel compile)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  actions: read
+  contents: read
 
 env:
   KERNEL_TAG: ${{ inputs.kernel_tag || 'sdm845-7.1-rc1-r0' }}
@@ -41,6 +50,7 @@ env:
 jobs:
   build-kernel:
     name: Build sdm845-mainline Kernel (${{ inputs.kernel_tag || 'sdm845-7.1-rc1-r0' }})
+    if: ${{ !inputs.reuse_kernel_run_id }}
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -72,22 +82,36 @@ jobs:
   build-image:
     name: Build Debian ${{ inputs.debian_suite || 'trixie' }} (${{ inputs.profile || 'phosh' }})
     needs: build-kernel
+    if: ${{ !cancelled() && (needs.build-kernel.result == 'success' || needs.build-kernel.result == 'skipped') }}
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download kernel artifacts
+      - name: Download kernel artifacts (from current run)
+        if: ${{ !inputs.reuse_kernel_run_id }}
         uses: actions/download-artifact@v4
         with:
           name: blueline-kernel-${{ env.KERNEL_TAG }}
           path: out/kernel
+
+      - name: Download kernel artifacts (reused from previous run)
+        if: ${{ inputs.reuse_kernel_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p out/kernel
+          gh run download "${{ inputs.reuse_kernel_run_id }}" \
+            --name "blueline-kernel-${{ env.KERNEL_TAG }}" \
+            --dir out/kernel
+          ls -lh out/kernel
 
       - name: Install rootfs and bootimg build tools
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             mmdebstrap \
+            arch-test \
             qemu-user-static \
             binfmt-support \
             debian-archive-keyring \
@@ -96,6 +120,7 @@ jobs:
             e2fsprogs \
             zstd \
             ca-certificates
+          sudo update-binfmts --enable qemu-aarch64 || true
 
       - name: Build Debian rootfs, sparse image, and boot.img
         env:
