@@ -43,7 +43,7 @@ make olddefconfig
 
 echo "==> Building Image.gz, dtbs, and Debian kernel packages..."
 make -j"$(nproc)" Image.gz qcom/sdm845-google-blueline.dtb
-make -j"$(nproc)" bindeb-pkg
+make -j"$(nproc)" DPKG_FLAGS=-d bindeb-pkg
 
 echo "==> Collecting build artifacts into ${OUT_DIR}..."
 cp -v arch/arm64/boot/Image.gz "${OUT_DIR}/Image.gz"

@@ -50,9 +50,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang lld llvm \
+            build-essential clang lld llvm \
             gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
-            bc bison flex libssl-dev libelf-dev pahole \
+            bc bison flex libssl-dev libelf-dev libdw-dev pahole \
             cpio xz-utils zstd dpkg-dev debhelper rsync kmod curl ca-certificates
 
       - name: Build kernel Image.gz, blueline DTB, and .deb packages
