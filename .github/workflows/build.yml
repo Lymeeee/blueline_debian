@@ -51,17 +51,16 @@ jobs:
   build-kernel:
     name: Build sdm845-mainline Kernel (${{ inputs.kernel_tag || 'sdm845-7.1-rc1-r0' }})
     if: ${{ !inputs.reuse_kernel_run_id }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install kernel cross-build dependencies
+      - name: Install kernel build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential clang lld llvm \
-            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
             bc bison flex libssl-dev libelf-dev libdw-dev pahole \
             cpio xz-utils zstd dpkg-dev debhelper rsync kmod curl ca-certificates
 
@@ -83,7 +82,7 @@ jobs:
     name: Build Debian ${{ inputs.debian_suite || 'trixie' }} (${{ inputs.profile || 'phosh' }})
     needs: build-kernel
     if: ${{ !cancelled() && (needs.build-kernel.result == 'success' || needs.build-kernel.result == 'skipped') }}
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -111,16 +110,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             mmdebstrap \
-            arch-test \
-            qemu-user-static \
-            binfmt-support \
             debian-archive-keyring \
-            mkbootimg \
             android-sdk-libsparse-utils \
             e2fsprogs \
             zstd \
+            python3 \
             ca-certificates
-          sudo update-binfmts --enable qemu-aarch64 || true
 
       - name: Build Debian rootfs, sparse image, and boot.img
         env:

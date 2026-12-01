@@ -29,7 +29,9 @@ cp "${SCRIPT_DIR}/config-sdm845.aarch64" .config
 
 export ARCH=arm64
 export LLVM=1
-export CROSS_COMPILE=aarch64-linux-gnu-
+if [ "$(uname -m)" != "aarch64" ]; then
+  export CROSS_COMPILE=aarch64-linux-gnu-
+fi
 export KBUILD_BUILD_USER=blueline-ci
 export KBUILD_BUILD_HOST=github-actions
 
