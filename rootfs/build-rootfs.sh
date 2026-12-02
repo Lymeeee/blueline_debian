@@ -26,10 +26,15 @@ BASE_PKGS=(
   udev
   dbus
   sudo
+  kbd
   locales
   openssh-server
   network-manager
   wpasupplicant
+  wireless-regdb
+  modemmanager
+  libqmi-utils
+  usbutils
   bluez
   ca-certificates
   curl
@@ -116,6 +121,41 @@ echo "==> Applying overlay configuration..."
 cp -a "${SCRIPT_DIR}/overlay/." "${ROOTFS_DIR}/"
 chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-usb-gadget.sh"
 
+echo "==> Installing Pixel 3 (blueline) firmware blobs into /lib/firmware..."
+FW_CACHE="${WORK_DIR}/fw-cache"
+mkdir -p "${FW_CACHE}" \
+  "${ROOTFS_DIR}/lib/firmware/qcom/sdm845/Google/blueline" \
+  "${ROOTFS_DIR}/lib/firmware/qca/Google/blueline" \
+  "${ROOTFS_DIR}/lib/firmware/ath10k/WCN3990/hw1.0"
+
+curl -fL --retry 3 "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/qcom/a630_sqe.fw" \
+  -o "${ROOTFS_DIR}/lib/firmware/qcom/a630_sqe.fw"
+curl -fL --retry 3 "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/qcom/a630_gmu.bin" \
+  -o "${ROOTFS_DIR}/lib/firmware/qcom/a630_gmu.bin"
+curl -fL --retry 3 "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/ath10k/WCN3990/hw1.0/firmware-5.bin" \
+  -o "${ROOTFS_DIR}/lib/firmware/ath10k/WCN3990/hw1.0/firmware-5.bin"
+
+FW_COMMIT="2a15e29129a607ee066b3950c578aab64e9bd82a"
+curl -fL --retry 3 "https://gitlab.com/sdm845-mainline/firmware-google-pixel3/-/archive/${FW_COMMIT}/firmware-google-pixel3-${FW_COMMIT}.tar.gz" \
+  -o "${FW_CACHE}/fw.tar.gz"
+tar -xzf "${FW_CACHE}/fw.tar.gz" -C "${FW_CACHE}"
+FW_SRC="${FW_CACHE}/firmware-google-pixel3-${FW_COMMIT}/lib/firmware"
+
+cp -a "${FW_SRC}/qcom/sdm845/Google/blueline/." "${ROOTFS_DIR}/lib/firmware/qcom/sdm845/Google/blueline/"
+cp -a "${FW_SRC}/qca/Google/blueline/crnv21.bin" "${ROOTFS_DIR}/lib/firmware/qca/Google/blueline/"
+cp -a "${FW_SRC}/postmarketos/qca/crbtfw21.tlv" "${ROOTFS_DIR}/lib/firmware/qca/"
+cp -a "${FW_SRC}/ftm5_fw.ftb" "${ROOTFS_DIR}/lib/firmware/"
+
+# Fix variant case mismatch: mainline DTS uses Google_blueline, board-2.bin has google_blueline
+python3 - "${FW_SRC}/postmarketos/ath10k/WCN3990/hw1.0/board-2.bin" \
+  "${ROOTFS_DIR}/lib/firmware/ath10k/WCN3990/hw1.0/board-2.bin" <<'PYEOF'
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+data = open(src, "rb").read().replace(b"google_blueline", b"Google_blueline")
+open(dst, "wb").write(data)
+PYEOF
+rm -rf "${FW_CACHE}"
+
 echo "${HOSTNAME_VAL}" > "${ROOTFS_DIR}/etc/hostname"
 cat > "${ROOTFS_DIR}/etc/hosts" <<EOF
 127.0.0.1 localhost
@@ -181,6 +221,7 @@ rm -f /tmp/kernel.deb
 # Enable Qualcomm mainline & bringup services
 systemctl enable ssh || true
 systemctl enable NetworkManager || true
+systemctl enable ModemManager || true
 systemctl enable zramswap || true
 systemctl enable blueline-usb-gadget.service || true
 systemctl enable blueline-resize-rootfs.service || true
@@ -188,6 +229,9 @@ systemctl enable droid-juicer.service || true
 systemctl enable rmtfs.service || true
 systemctl enable pd-mapper.service || true
 systemctl enable tqftpserv.service || true
+if [ "${PROFILE}" = "phosh" ]; then
+  systemctl enable phosh.service || true
+fi
 
 # Clean apt cache to shrink image
 apt-get clean

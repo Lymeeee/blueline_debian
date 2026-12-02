@@ -24,7 +24,7 @@ cd "${GADGET_DIR}"
 echo 0x18d1 > idVendor
 echo 0x4ee7 > idProduct
 echo 0x0100 > bcdDevice
-echo 0x0200 > bcdUSB
+echo 0x0300 > bcdUSB
 
 mkdir -p strings/0x409
 echo "blueline-debian" > strings/0x409/serialnumber

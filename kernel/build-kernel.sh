@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-KERNEL_TAG="${KERNEL_TAG:-sdm845-7.1-rc1-r0}"
+KERNEL_TAG="${KERNEL_TAG:-v7.4-wip2}"
 KERNEL_REPO_ARCHIVE="${KERNEL_REPO_ARCHIVE:-https://gitlab.com/sdm845-mainline/linux/-/archive/${KERNEL_TAG}/linux-${KERNEL_TAG}.tar.gz}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -22,6 +22,15 @@ if [ ! -d "${SRC_DIR}" ]; then
 fi
 
 cd "${SRC_DIR}"
+
+if [ -d "${SCRIPT_DIR}/patches" ]; then
+  shopt -s nullglob
+  for p in "${SCRIPT_DIR}/patches/"*.patch; do
+    echo "==> Applying patch: $(basename "${p}")"
+    patch -p1 --forward < "${p}"
+  done
+  shopt -u nullglob
+fi
 
 echo "==> Preparing .config from pmaports sdm845 baseline + Debian fragment..."
 cp "${SCRIPT_DIR}/config-sdm845.aarch64" .config

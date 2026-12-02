@@ -54,4 +54,19 @@
    * **优化编译耗时（关闭 DWARF5 / BTF_MODULES）**：pmaports 基线开启了 `CONFIG_DEBUG_INFO_DWARF5=y` 与 `CONFIG_DEBUG_INFO_BTF_MODULES=y`，导致 `pahole` 给 997 个模块逐个生成 BTF 拖慢构建至 ~50+ 分钟。已在 `debian-blueline.fragment` 与 `build-kernel.sh` 中双重强制开启 `CONFIG_DEBUG_INFO_NONE=y` 并关闭 `DEBUG_INFO_DWARF5` / `DEBUG_INFO_BTF_MODULES`。
    * **绕过 `bindeb-pkg` 的 `binary-headers` 交叉编译报错**：内核 7.x 的 `bindeb-pkg` 在 `binary-headers` 阶段会交叉编译 arm64 `fixdep` 导致缺少 `sys/types.h` 报错。改为在 `kernel/build-kernel.sh` 中编完 `Image.gz` + `modules` + `dtb` 后，直接用 `make modules_install INSTALL_MOD_STRIP=1` + `dpkg-deb --build` 打包标准 `linux-image-<ver>_1_arm64.deb`（带 `depmod` 与 `update-initramfs` postinst），一步到位且避免重复编译。
    * **修复 `build-image` 阶段并支持复用内核**：`build-kernel` 已成功产出并上传 `blueline-kernel-sdm845-7.1-rc1-r0`（run `46645888614`）；`build-image` 阶段补装 `arch-test` 并完善 chroot 的 `/proc` `/sys` `/dev` 绑定挂载，同时为 CI 增加 `reuse_kernel_run_id` 参数以便改 rootfs 时免重编内核。
-   * **修复 Ubuntu `mkbootimg` 缺 `gki` 模块并切到原生 ARM64 runner**：`rootfs/pack-bootimg.sh` 改为内置纯 Python 3 打包标准 Android Boot Image v0（零外部依赖）；`build-image` 切换至 `ubuntu-24.04-arm` 原生 ARM64 runner，摆脱 15 分钟 QEMU 模拟耗时。
+   * **修复 Ubuntu `mkbootimg` 缺 `gki` 模块并切到原生 ARM64 runner**：`rootfs/pack-bootimg.sh` 改为内置纯 Python 3 打包标准 Android Boot Image v0（零外部依赖）；`build-image` 与 `build-kernel` 均切换至 `ubuntu-24.04-arm` 原生 ARM64 runner，摆脱 15 分钟 QEMU 模拟耗时，实测 2m19s 出包。
+
+## 3. 真机实测 Bring-up 与 `v7.4-wip2` 升级
+
+1. **首次刷机实测成果**
+   * Pixel 3 成功进入纯 Debian `trixie` 系统，自动扩容 51GB `userdata` 成功，USB NCM 网卡（`172.16.42.1/24`）可用。
+   * 现场定位并修复 3 个问题：
+     * `phosh.service` 未默认启用且缺少 `kbd`（`chvt`）；
+     * 设备本地 `vendor_a` 分区 ext4 目录损坏导致 `droid-juicer` 无法提取 GPU/DSP 固件；推入 `a630_sqe.fw` + `a630_gmu.bin` + `firmware-google-pixel3` 全套后，Adreno 630 3D 加速与 Phosh 桌面成功点亮；
+     * Wi-Fi 缺少 `ath10k/WCN3990/hw1.0/firmware-5.bin` 且 `board-2.bin` 内 variant 为小写 `google_blueline`（DTS 为 `Google_blueline`），修复大小写后可扫到热点，同时补装 `wireless-regdb` 解决 0 格信号与 5GHz 限制。
+
+2. **升级至 `sdm845-mainline` `v7.4-wip2`（USB-C DRD + 满血 USB3 + 音频 + 基带）**
+   * 查实 Google 官方下游 `sdm845-b1c1-usb.dtsi`：Pixel 3 使用高通 `PMI8998` 内置 Type-C / PD PHY（非外置 FUSB302），且主板硬件未接通 USB-C DP Alt Mode（Pixel 8 才开始支持，后续可通过 USB3 + DisplayLink 扩展坞替代）。
+   * `v7.4-wip2` 原生已合入 `pmi8998_typec` + `pmi8998_vbus` + `usb_1_dwc3` (`dr_mode = "otg"; usb-role-switch`) + `usb_1_qmpphy`（修复了 7.1 里写反的 `vdda-phy`/`vdda-pll` 供电并接通 `orientation-switch`）+ `wcd9340` / `cs35l36` 双扬声器音频。
+   * 新增补丁 `kernel/patches/0001-blueline-enable-usb-c-dual-power-role-vbus.patch`，将 `power-role` 升级为 `dual` 并挂接 `&pmi8998_vbus`（5V @ 900mA 对外供电）。
+   * 将全套 Pixel 3 固件（含大小写修复后的 `board-2.bin`）、`kbd`、`wireless-regdb`、`modemmanager`、`libqmi-utils`、`usbutils`、USB 3.0 gadget (`bcdUSB=0x0300`) 及 `phosh.service` 自启全部固化进构建脚本。

@@ -12,7 +12,7 @@ on:
       kernel_tag:
         description: 'sdm845-mainline/linux git tag'
         required: true
-        default: 'sdm845-7.1-rc1-r0'
+        default: 'v7.4-wip2'
         type: string
       debian_suite:
         description: 'Debian suite'
@@ -43,13 +43,13 @@ permissions:
   contents: read
 
 env:
-  KERNEL_TAG: ${{ inputs.kernel_tag || 'sdm845-7.1-rc1-r0' }}
+  KERNEL_TAG: ${{ inputs.kernel_tag || 'v7.4-wip2' }}
   DEBIAN_SUITE: ${{ inputs.debian_suite || 'trixie' }}
   PROFILE: ${{ inputs.profile || 'phosh' }}
 
 jobs:
   build-kernel:
-    name: Build sdm845-mainline Kernel (${{ inputs.kernel_tag || 'sdm845-7.1-rc1-r0' }})
+    name: Build sdm845-mainline Kernel (${{ inputs.kernel_tag || 'v7.4-wip2' }})
     if: ${{ !inputs.reuse_kernel_run_id }}
     runs-on: ubuntu-24.04-arm
     steps:
@@ -60,7 +60,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential clang lld llvm \
+            build-essential clang lld llvm patch \
             bc bison flex libssl-dev libelf-dev libdw-dev pahole \
             cpio xz-utils zstd dpkg-dev debhelper rsync kmod curl ca-certificates
 
@@ -115,6 +115,7 @@ jobs:
             e2fsprogs \
             zstd \
             python3 \
+            curl \
             ca-certificates
 
       - name: Build Debian rootfs, sparse image, and boot.img

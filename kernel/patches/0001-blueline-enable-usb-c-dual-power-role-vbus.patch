@@ -1,0 +1,46 @@
+From: blueline_debian <blueline-ci@github-actions>
+Subject: [PATCH] arm64: dts: qcom: sdm845-google-common: enable USB-C dual power role with PMI8998 VBUS
+
+Enable dual power role (DRP) with try-power-role="sink", 5V@900mA source PDO
+(matching Google downstream sdm845-b1c1-usb.dtsi), and bind pmi8998_vbus so
+Google Pixel 3 (blueline) can supply 5V VBUS to USB-C OTG peripherals directly.
+
+---
+ arch/arm64/boot/dts/qcom/sdm845-google-common.dtsi | 15 +++++++--------
+ 1 file changed, 7 insertions(+), 8 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/qcom/sdm845-google-common.dtsi b/arch/arm64/boot/dts/qcom/sdm845-google-common.dtsi
+index 111111111111..222222222222 100644
+--- a/arch/arm64/boot/dts/qcom/sdm845-google-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sdm845-google-common.dtsi
+@@ -753,19 +753,18 @@ &pmi8998_typec {
+ 	connector {
+ 		compatible = "usb-c-connector";
+ 
+-		/*
+-		 * Sink only for now, as the PMI8998 charger doesn't provide
+-		 * the VBUS output yet. Switch to the dual power role with
+-		 * source PDOs, try-power-role and vbus-supply once it is
+-		 * supported.
+-		 *
+-		 * Higher voltage sink PDOs will be added once the charger
+-		 * driver programs the allowed USBIN adapter voltage.
+-		 */
+-		power-role = "sink";
++		power-role = "dual";
+ 		data-role = "dual";
++		try-power-role = "sink";
+ 		self-powered;
+ 
++		vbus-supply = <&pmi8998_vbus>;
++
++		source-pdos = <PDO_FIXED(5000, 900,
++					 PDO_FIXED_DUAL_ROLE |
++					 PDO_FIXED_USB_COMM |
++					 PDO_FIXED_DATA_SWAP)>;
++
+ 		sink-pdos = <PDO_FIXED(5000, 3000,
+ 				       PDO_FIXED_USB_COMM |
+ 				       PDO_FIXED_DATA_SWAP)>;
+-- 
+2.43.0

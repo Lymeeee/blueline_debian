@@ -1,5 +1,5 @@
 # Extra Kconfig tweaks for Debian trixie on Google Pixel 3 (blueline)
-# Keep systemd, zram, USB gadget networking, and Android partition mounting happy
+# Keep systemd, zram, USB-C DRD/USB3, audio, and Android partition mounting happy
 CONFIG_AUTOFS_FS=y
 CONFIG_DMIID=y
 CONFIG_TMPFS_POSIX_ACL=y
@@ -13,6 +13,25 @@ CONFIG_F2FS_FS=y
 CONFIG_VFAT_FS=y
 CONFIG_NLS_CODEPAGE_437=y
 CONFIG_NLS_ISO8859_1=y
+
+# Built-in USB-C role switching, PMI8998 VBUS 5V boost, and USB 3.0 Host/UASP
+CONFIG_TYPEC=y
+CONFIG_TYPEC_TCPM=y
+CONFIG_TYPEC_QCOM_PMIC=y
+CONFIG_REGULATOR_QCOM_USB_VBUS=y
+CONFIG_CHARGER_QCOM_SMB2=y
+CONFIG_USB_DWC3=y
+CONFIG_USB_DWC3_DUAL_ROLE=y
+CONFIG_USB_XHCI_HCD=y
+CONFIG_USB_XHCI_PLAT=y
+CONFIG_USB_STORAGE=y
+CONFIG_USB_UAS=y
+
+# Pixel 3 audio codecs (CS35L36 dual amp + WCD9340)
+CONFIG_SND_SOC_CS35L36=m
+CONFIG_SND_SOC_WCD934X=m
+CONFIG_SND_SOC_SDM845=m
+
 # Avoid huge debug/BTF payloads and slow pahole BTF generation during CI builds
 CONFIG_DEBUG_INFO_NONE=y
 # CONFIG_DEBUG_INFO is not set
