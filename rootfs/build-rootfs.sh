@@ -36,6 +36,12 @@ BASE_PKGS=(
   libqmi-utils
   usbutils
   bluez
+  iio-sensor-proxy
+  geoclue-2.0
+  libcamera-tools
+  v4l-utils
+  neard
+  callaudiod
   ca-certificates
   curl
   vim
@@ -69,9 +75,12 @@ case "${PROFILE}" in
     PROFILE_PKGS=(
       phosh-core
       phosh-plugins
+      phosh-mobile-settings
       squeekboard
       gnome-terminal
       firefox-esr
+      millipixels
+      gnome-snapshot
       pipewire-audio
       fonts-noto-cjk
       fonts-dejavu
@@ -229,6 +238,8 @@ systemctl enable droid-juicer.service || true
 systemctl enable rmtfs.service || true
 systemctl enable pd-mapper.service || true
 systemctl enable tqftpserv.service || true
+systemctl enable iio-sensor-proxy.service || true
+systemctl enable neard.service || true
 if [ "${PROFILE}" = "phosh" ]; then
   systemctl enable phosh.service || true
 fi
