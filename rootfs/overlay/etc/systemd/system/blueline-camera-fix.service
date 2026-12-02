@@ -1,10 +1,10 @@
 [Unit]
-Description=Reload imx355 front cameras after camss initializes MCLK2 on Pixel 3
+Description=Bind imx355 front cameras after camss initializes MCLK2 on Pixel 3
 After=systemd-udev-settle.service multi-user.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'modprobe -r imx355 2>/dev/null || true; sleep 0.3; modprobe imx355'
+ExecStart=/bin/sh -c 'for dev in 17-0010 17-001a; do [ ! -e /sys/bus/i2c/drivers/imx355/$dev ] && echo "$dev" > /sys/bus/i2c/drivers/imx355/bind 2>/dev/null || true; done'
 RemainAfterExit=yes
 
 [Install]

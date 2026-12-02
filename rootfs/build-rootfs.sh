@@ -32,6 +32,7 @@ BASE_PKGS=(
   network-manager
   wpasupplicant
   wireless-regdb
+  iw
   modemmanager
   libqmi-utils
   usbutils
@@ -40,6 +41,7 @@ BASE_PKGS=(
   geoclue-2.0
   libcamera-tools
   libcamera-ipa
+  libspa-0.2-libcamera
   v4l-utils
   callaudiod
   ca-certificates
