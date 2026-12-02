@@ -71,3 +71,8 @@
    * 新增补丁 `kernel/patches/0001-blueline-enable-usb-c-dual-power-role-vbus.patch`，将 `power-role` 升级为 `dual` 并挂接 `&pmi8998_vbus`（5V @ 900mA 对外供电）。
    * 将全套 Pixel 3 固件（含大小写修复后的 `board-2.bin`）、`kbd`、`wireless-regdb`、`modemmanager`、`libqmi-utils`、`usbutils`、USB 3.0 gadget (`bcdUSB=0x0300`) 及 `phosh.service` 自启全部固化进构建脚本。
    * 补充预装外设用户态套装：`iio-sensor-proxy`（SLPI 传感器）、`geoclue-2.0`（GPS）、`libcamera-tools`/`v4l-utils`/`gnome-snapshot`（前后三摄）、`callaudiod`（音频路由）、`phosh-mobile-settings`（移除 `trixie` 中不存在的 `neard` 和 `millipixels`）。
+
+3. **v7.4-wip2 实测验证与修复回写**
+   * **满血 USB 3.0 + USB-C DRP**：实测 `lsusb -t` 跑满 `5000M`（5Gbps），`/sys/class/typec/port0` 支持 `source [sink]` 与 `host [device]`。
+   * **音频双扬声器 UCM2**：新增 `rootfs/overlay/usr/share/alsa/ucm2/Google/blueline/{Pixel 3.conf,HiFi.conf}` 及 `conf.d/sdm845` 软链，消除 Dummy Output，PipeWire 识别为 `Built-in Audio Stereo Speakers`。
+   * **Wi-Fi 5GHz**：`wireless-regdb` 默认指向 Debian 自签名版导致内核 `cfg80211` 拒载，在 `build-rootfs.sh` 中切换为 `regulatory.db-upstream`。
