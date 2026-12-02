@@ -1,0 +1,11 @@
+[Unit]
+Description=Reload imx355 front cameras after camss initializes MCLK2 on Pixel 3
+After=systemd-udev-settle.service multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'modprobe -r imx355 2>/dev/null || true; sleep 0.3; modprobe imx355'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -76,3 +76,5 @@
    * **满血 USB 3.0 + USB-C DRP**：实测 `lsusb -t` 跑满 `5000M`（5Gbps），`/sys/class/typec/port0` 支持 `source [sink]` 与 `host [device]`。
    * **音频双扬声器 UCM2**：新增 `rootfs/overlay/usr/share/alsa/ucm2/Google/blueline/{Pixel 3.conf,HiFi.conf}` 及 `conf.d/sdm845` 软链，消除 Dummy Output，PipeWire 识别为 `Built-in Audio Stereo Speakers`。
    * **Wi-Fi 5GHz**：`wireless-regdb` 默认指向 Debian 自签名版导致内核 `cfg80211` 拒载，在 `build-rootfs.sh` 中切换为 `regulatory.db-upstream`。
+   * **触控休眠恢复**：`stmfts` 在 `s2idle` 唤醒后无响应，新增 `/usr/lib/systemd/system-sleep/blueline-resume.sh` 唤醒后自动重载 `stmfts`。
+   * **前后三摄全部复活**：开机时 `imx355` 抢跑在 `camss` 初始化 `MCLK2` 之前导致 I2C `-6` 进而卡死 `v4l2-async`；新增 `blueline-camera-fix.service` 在开机后重载 `imx355`，三颗镜头（IMX363 + 双 IMX355）全部被 `libcamera` 识别，并补装 `libcamera-ipa` 启用 SoftISP。
