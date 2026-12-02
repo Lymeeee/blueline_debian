@@ -74,7 +74,15 @@
 
 3. **v7.4-wip2 实测验证与修复回写**
    * **满血 USB 3.0 + USB-C DRP**：实测 `lsusb -t` 跑满 `5000M`（5Gbps），`/sys/class/typec/port0` 支持 `source [sink]` 与 `host [device]`。
-   * **音频双扬声器 UCM2**：新增 `rootfs/overlay/usr/share/alsa/ucm2/Google/blueline/{Pixel 3.conf,HiFi.conf}` 及 `conf.d/sdm845` 软链，消除 Dummy Output，PipeWire 识别为 `Built-in Audio Stereo Speakers`。
-   * **Wi-Fi 5GHz**：`wireless-regdb` 默认指向 Debian 自签名版导致内核 `cfg80211` 拒载，在 `build-rootfs.sh` 中切换为 `regulatory.db-upstream`。
-   * **触控休眠恢复**：`stmfts` 在 `s2idle` 唤醒后无响应，新增 `/usr/lib/systemd/system-sleep/blueline-resume.sh` 唤醒后自动重载 `stmfts`。
-   * **前后三摄全部复活**：开机时 `imx355` 抢跑在 `camss` 初始化 `MCLK2` 之前导致 I2C `-6` 进而卡死 `v4l2-async`；新增 `blueline-camera-fix.service` 在开机后重载 `imx355`，三颗镜头（IMX363 + 双 IMX355）全部被 `libcamera` 识别，并补装 `libcamera-ipa` 启用 SoftISP。
+   * **音频双扬声器 UCM2**：新增 `rootfs/overlay/usr/share/alsa/ucm2/Google/blueline/{Pixel 3.conf,HiFi.conf}` 及 `conf.d/sdm845` 软链，消除 Dummy Output，PipeWire 识别为 `Built-in Audio Stereo Speakers`，**实机外放测试通过**。
+   * **Wi-Fi 5GHz 排查**：`wireless-regdb` 默认指向 Debian 自签名版导致内核 `cfg80211` 拒载，已切换为 `regulatory.db-upstream` 并确认 `iw phy0 info` 已开放 5GHz 信道（23~30 dBm）；目前 2.4GHz 信号满格可用，5GHz 仍无响应（疑似 `board-2.bin` 里的 `bdwlan` BDF 校准表版本问题，后续可换 `EVT1.0`/`EVT1.1` 测试）。
+   * **触控休眠恢复**：`stmfts` 在 `s2idle` 唤醒后无响应，新增 `/usr/lib/systemd/system-sleep/blueline-resume.sh` 唤醒后自动重载 `stmfts`，**实机测试恢复正常**。
+   * **前后三摄全部复活**：开机时 `imx355` 抢跑在 `camss` 初始化 `MCLK2` 之前导致 I2C `-6` 进而卡死 `v4l2-async`；新增 `blueline-camera-fix.service`（采用 sysfs `bind`）在开机后自动绑定 `17-0010`/`17-001a`，三颗镜头（IMX363 + 双 IMX355）全部被 `libcamera` 与 PipeWire（补装 `libcamera-ipa` + `libspa-0.2-libcamera`）识别，底层 `cam` 抓图正常（后摄 1080p 23fps / 12MP 30fps，前摄 60~120fps）。
+     * 已知小问题：① 上游 `v7.4-wip2` DTS 把两颗前摄 `orientation` 错标为 `BACK`；② `gnome-snapshot` 在 Adreno 630 Freedreno 上渲染 PipeWire dmabuf 存在黑屏闪白条 bug。
+   * **基带 & 外设**：`qmicli -d qrtr://0` 与 `nmcli dev`（`qrtr0`）已确认高通 X20 基带在线；USB-C DP Alt Mode 确认系 Pixel 3 硬件/厂商层面阉割（Pixel 8 起才支持），外接显示器需走 USB 3.0 + DisplayLink 扩展坞。
+
+## 4. 下次待办（TODO）
+1. DTS 小补丁：把 `sdm845-google-common.dtsi` 两颗前摄 `imx355` 的 `orientation` 改为 `MEDIA_ORIENTATION_FRONT`。
+2. 音频补齐：在 `HiFi.conf` 中补充三颗数字麦克风（`DMIC0`/`DMIC3`/`DMIC4`）录音路由。
+3. Wi-Fi 5GHz：对比测试 `firmware-google-pixel3` 里其他 `bdwlan` 校准文件；如遇开机被基带 `XPU violation` 竞态撞挂，给 `ath10k_snoc` 加开机延迟加载。
+4. 基带实测：插 SIM 卡实测 4G 移动数据与 GPS (`geoclue-2.0`)。
