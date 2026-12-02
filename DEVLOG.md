@@ -70,4 +70,4 @@
    * `v7.4-wip2` 原生已合入 `pmi8998_typec` + `pmi8998_vbus` + `usb_1_dwc3` (`dr_mode = "otg"; usb-role-switch`) + `usb_1_qmpphy`（修复了 7.1 里写反的 `vdda-phy`/`vdda-pll` 供电并接通 `orientation-switch`）+ `wcd9340` / `cs35l36` 双扬声器音频。
    * 新增补丁 `kernel/patches/0001-blueline-enable-usb-c-dual-power-role-vbus.patch`，将 `power-role` 升级为 `dual` 并挂接 `&pmi8998_vbus`（5V @ 900mA 对外供电）。
    * 将全套 Pixel 3 固件（含大小写修复后的 `board-2.bin`）、`kbd`、`wireless-regdb`、`modemmanager`、`libqmi-utils`、`usbutils`、USB 3.0 gadget (`bcdUSB=0x0300`) 及 `phosh.service` 自启全部固化进构建脚本。
-   * 补充预装外设用户态套装：`iio-sensor-proxy`（SLPI 传感器）、`geoclue-2.0`（GPS）、`libcamera-tools`/`v4l-utils`/`millipixels`/`gnome-snapshot`（前后三摄）、`neard`（NFC）、`callaudiod`（音频路由）、`phosh-mobile-settings`。
+   * 补充预装外设用户态套装：`iio-sensor-proxy`（SLPI 传感器）、`geoclue-2.0`（GPS）、`libcamera-tools`/`v4l-utils`/`gnome-snapshot`（前后三摄）、`callaudiod`（音频路由）、`phosh-mobile-settings`（移除 `trixie` 中不存在的 `neard` 和 `millipixels`）。
