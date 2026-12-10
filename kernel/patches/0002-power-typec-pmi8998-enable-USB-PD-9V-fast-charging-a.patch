@@ -1,0 +1,217 @@
+From 9203b52fbc6544f067b6bbad1f6b41614071f5f2 Mon Sep 17 00:00:00 2001
+From: blueline_debian <blueline-ci@github-actions>
+Date: Thu, 10 Dec 2026 15:06:35 +0800
+Subject: [PATCH 2/3] power/typec: pmi8998: enable USB-PD 9V fast charging and
+ battery FCC limit
+
+---
+ drivers/power/supply/qcom_smbx.c              | 55 ++++++++++++++
+ .../tcpm/qcom/qcom_pmic_typec_port_gen1.c     | 71 +++++++++++++++++++
+ 2 files changed, 126 insertions(+)
+
+diff --git a/drivers/power/supply/qcom_smbx.c b/drivers/power/supply/qcom_smbx.c
+index 107b55b..8baa124 100644
+--- a/drivers/power/supply/qcom_smbx.c
++++ b/drivers/power/supply/qcom_smbx.c
+@@ -209,6 +209,11 @@
+ #define EN_LEGACY_CABLE_DETECTION_BIT			BIT(1)
+ #define ALLOW_PD_DRING_UFP_TCCDB_BIT			BIT(0)
+ 
++#define USBIN_ADAPTER_ALLOW_CFG				0x360
++#define USBIN_ADAPTER_ALLOW_MASK			GENMASK(3, 0)
++#define USBIN_ADAPTER_ALLOW_5V				0x0
++#define USBIN_ADAPTER_ALLOW_5V_TO_9V			0x3
++
+ #define USBIN_OPTIONS_1_CFG				0x362
+ #define CABLE_R_SEL_BIT					BIT(7)
+ #define HVDCP_AUTH_ALG_EN_CFG_BIT			BIT(6)
+@@ -343,6 +348,8 @@
+ #define SMB2_FLOAT_VOLTAGE_MIN_UV			3487500
+ #define SMB2_FLOAT_VOLTAGE_MAX_UV			4920000
+ #define SMB2_FLOAT_VOLTAGE_STEP_UV			7500
++#define SMB2_FAST_CHARGE_CURRENT_MIN_UA			500000
++#define SMB2_FAST_CHARGE_CURRENT_MAX_UA			3000000
+ /* clang-format on */
+ 
+ enum charger_status {
+@@ -528,12 +535,21 @@ static inline int smb_get_current_limit(struct smb_chip *chip,
+ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
+ {
+ 	unsigned char val_raw;
++	unsigned int icl_opt;
++	int rc;
+ 
+ 	if (val > 4800000) {
+ 		dev_err(chip->dev,
+ 			"Can't set current limit higher than 4800000uA");
+ 		return -EINVAL;
+ 	}
++
++	icl_opt = (val > 500000) ? USBIN_MODE_CHG_BIT : USB51_MODE_BIT;
++	rc = regmap_update_bits(chip->regmap, chip->base + USBIN_ICL_OPTIONS,
++				USB51_MODE_BIT | USBIN_MODE_CHG_BIT, icl_opt);
++	if (rc < 0)
++		return rc;
++
+ 	val_raw = val / CURRENT_SCALE_FACTOR;
+ 
+ 	return regmap_write(chip->regmap, chip->base + USBIN_CURRENT_LIMIT_CFG,
+@@ -575,6 +591,18 @@ static void smb_status_change_work(struct work_struct *work)
+ 		return;
+ 	}
+ 
++	/* Preserve USB-PD ICL already programmed by TCPM */
++	{
++		unsigned int apsd_result = 0;
++
++		rc = regmap_read(chip->regmap, chip->base + APSD_RESULT_STATUS,
++				 &apsd_result);
++		if (!rc && (apsd_result & ICL_OVERRIDE_LATCH_BIT)) {
++			power_supply_changed(chip->chg_psy);
++			return;
++		}
++	}
++
+ 	switch (charger_type) {
+ 	case POWER_SUPPLY_USB_TYPE_CDP:
+ 		current_ua = CDP_CURRENT_UA;
+@@ -805,6 +833,16 @@ static const struct smb_init_register smb_init_seq[] = {
+ 	  .mask = SOC_LT_CHG_RECHARGE_THRESH_SEL_BIT |
+ 		  VBT_LT_CHG_RECHARGE_THRESH_SEL_BIT,
+ 	  .val = VBT_LT_CHG_RECHARGE_THRESH_SEL_BIT },
++	{ .addr = USBIN_ADAPTER_ALLOW_CFG,
++	  .mask = USBIN_ADAPTER_ALLOW_MASK,
++	  .val = USBIN_ADAPTER_ALLOW_5V_TO_9V },
++	{ .addr = JEITA_EN_CFG,
++	  .mask = JEITA_EN_HARDLIMIT_BIT | JEITA_EN_HOT_SL_FCV_BIT |
++		  JEITA_EN_COLD_SL_FCV_BIT | JEITA_EN_HOT_SL_CCC_BIT |
++		  JEITA_EN_COLD_SL_CCC_BIT,
++	  .val = JEITA_EN_HARDLIMIT_BIT | JEITA_EN_HOT_SL_FCV_BIT |
++		 JEITA_EN_COLD_SL_FCV_BIT | JEITA_EN_HOT_SL_CCC_BIT |
++		 JEITA_EN_COLD_SL_CCC_BIT },
+ 	{ .addr = USBIN_OPTIONS_1_CFG, .mask = HVDCP_EN_BIT, .val = 0 },
+ 	/*
+ 	 * Match downstream defaults
+@@ -1050,6 +1088,23 @@ static int smb_probe(struct platform_device *pdev)
+ 		return dev_err_probe(chip->dev, rc, "Couldn't set vbat max\n");
+ 
+ skip_float_voltage:
++	if (power_supply_battery_info_has_prop(chip->batt_info,
++					       POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX)) {
++		int fcc_ua = clamp(chip->batt_info->constant_charge_current_max_ua,
++				   SMB2_FAST_CHARGE_CURRENT_MIN_UA,
++				   SMB2_FAST_CHARGE_CURRENT_MAX_UA);
++		unsigned int fcc_raw = fcc_ua / CURRENT_SCALE_FACTOR;
++
++		rc = regmap_update_bits(chip->regmap,
++					chip->base + FAST_CHARGE_CURRENT_CFG,
++					FAST_CHARGE_CURRENT_SETTING_MASK,
++					fcc_raw);
++		if (rc < 0)
++			dev_warn(chip->dev, "Couldn't set fast charge current: %d\n", rc);
++		else
++			dev_info(chip->dev, "Set fast charge current limit to %d uA\n", fcc_ua);
++	}
++
+ 	rc = smb_init_irq(chip, &irq, "bat-ov", smb_handle_batt_overvoltage);
+ 	if (rc < 0)
+ 		return rc;
+diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port_gen1.c b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port_gen1.c
+index b4e3e49..cdc0d3f 100644
+--- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port_gen1.c
++++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port_gen1.c
+@@ -55,6 +55,20 @@
+ #define TYPEC_CFG_3_REG					0x5a
+ #define  EN_TRYSINK_MODE				BIT(2)
+ 
++#define CMD_APSD_REG					0x41
++#define  ICL_OVERRIDE_BIT				BIT(1)
++
++#define USBIN_ADAPTER_ALLOW_CFG_REG			0x60
++#define  USBIN_ADAPTER_ALLOW_MASK			GENMASK(3, 0)
++#define  USBIN_ADAPTER_ALLOW_5V_TO_9V			0x3
++
++#define USBIN_ICL_OPTIONS_REG				0x66
++#define  USB51_MODE_BIT					BIT(1)
++#define  USBIN_MODE_CHG_BIT				BIT(0)
++
++#define USBIN_CURRENT_LIMIT_CFG_REG			0x70
++#define  USBIN_ICL_STEP_MA				25
++
+ #define TYPEC_INTRPT_ENB_REG				0x67
+ #define  VBUS_ERROR_INT_EN				BIT(5)
+ #define  DEBOUNCE_DONE_INT_EN				BIT(3)
+@@ -198,6 +212,62 @@ out:
+ 	return ret;
+ }
+ 
++static int gen1_typec_set_current_limit(struct tcpc_dev *tcpc,
++					u32 max_ma, u32 mv)
++{
++	struct pmic_typec *tcpm = tcpc_to_tcpm(tcpc);
++	struct gen1_typec_port *port = tcpm->pmic_typec_port;
++	unsigned int icl_opt;
++	u32 clamped_ma;
++	int ret;
++
++	mutex_lock(&port->lock);
++
++	if (max_ma == 0) {
++		regmap_update_bits(port->regmap, port->base + CMD_APSD_REG,
++				   ICL_OVERRIDE_BIT, 0);
++		ret = regmap_write(port->regmap,
++				   port->base + USBIN_CURRENT_LIMIT_CFG_REG,
++				   500 / USBIN_ICL_STEP_MA);
++		mutex_unlock(&port->lock);
++		return ret;
++	}
++
++	clamped_ma = min_t(u32, max_ma, 3000);
++
++	if (mv > 5000) {
++		ret = regmap_update_bits(port->regmap,
++					 port->base + USBIN_ADAPTER_ALLOW_CFG_REG,
++					 USBIN_ADAPTER_ALLOW_MASK,
++					 USBIN_ADAPTER_ALLOW_5V_TO_9V);
++		if (ret)
++			goto out;
++	}
++
++	icl_opt = (clamped_ma > 500) ? USBIN_MODE_CHG_BIT : USB51_MODE_BIT;
++	ret = regmap_update_bits(port->regmap,
++				 port->base + USBIN_ICL_OPTIONS_REG,
++				 USB51_MODE_BIT | USBIN_MODE_CHG_BIT,
++				 icl_opt);
++	if (ret)
++		goto out;
++
++	ret = regmap_write(port->regmap,
++			   port->base + USBIN_CURRENT_LIMIT_CFG_REG,
++			   clamped_ma / USBIN_ICL_STEP_MA);
++	if (ret)
++		goto out;
++
++	ret = regmap_update_bits(port->regmap, port->base + CMD_APSD_REG,
++				 ICL_OVERRIDE_BIT, ICL_OVERRIDE_BIT);
++	if (!ret)
++		dev_info(port->dev, "USB-PD sink limit set: %u mV @ %u mA\n",
++			 mv, clamped_ma);
++out:
++	mutex_unlock(&port->lock);
++	return ret;
++}
++
+ static int gen1_typec_get_cc(struct tcpc_dev *tcpc,
+ 			     enum typec_cc_status *cc1,
+ 			     enum typec_cc_status *cc2)
+@@ -592,6 +662,7 @@ int qcom_pmic_typec_gen1_port_probe(struct platform_device *pdev,
+ 
+ 	tcpm->tcpc.get_vbus = gen1_typec_get_vbus;
+ 	tcpm->tcpc.set_vbus = gen1_typec_set_vbus;
++	tcpm->tcpc.set_current_limit = gen1_typec_set_current_limit;
+ 	tcpm->tcpc.get_cc = gen1_typec_get_cc;
+ 	tcpm->tcpc.set_cc = gen1_typec_set_cc;
+ 	tcpm->tcpc.set_polarity = gen1_typec_set_polarity;
+-- 
+2.56.0
+
