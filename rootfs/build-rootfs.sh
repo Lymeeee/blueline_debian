@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SUITE="${SUITE:-trixie}"
-PROFILE="${PROFILE:-phosh}"
+PROFILE="${PROFILE:-denial}"
 HOSTNAME_VAL="${HOSTNAME_VAL:-blueline}"
 DEFAULT_USER="${DEFAULT_USER:-debian}"
 DEFAULT_PASS="${DEFAULT_PASS:-debian}"
@@ -73,6 +73,19 @@ case "${PROFILE}" in
   cli)
     IMAGE_SIZE_MB="${IMAGE_SIZE_MB:-2048}"
     ;;
+  denial)
+    PROFILE_PKGS=(
+      foot
+      firefox-esr
+      pipewire-audio
+      mesa-vulkan-drivers
+      xdg-desktop-portal
+      xdg-desktop-portal-gtk
+      polkitd
+      fonts-noto-cjk
+      fonts-dejavu
+    )
+    ;;
   phosh)
     PROFILE_PKGS=(
       phosh-core
@@ -110,7 +123,7 @@ case "${PROFILE}" in
     )
     ;;
   *)
-    echo "Unsupported PROFILE: ${PROFILE} (expected: cli | phosh | sway | gnome)" >&2
+    echo "Unsupported PROFILE: ${PROFILE} (expected: cli | denial | phosh | sway | gnome)" >&2
     exit 1
     ;;
 esac
@@ -248,7 +261,21 @@ systemctl enable rmtfs.service || true
 systemctl enable pd-mapper.service || true
 systemctl enable tqftpserv.service || true
 systemctl enable iio-sensor-proxy.service || true
-if [ "${PROFILE}" = "phosh" ]; then
+if [ "${PROFILE}" = "denial" ]; then
+  mkdir -p /etc/apt/keyrings
+  curl -fsSL "https://packages.denialwm.org/denial-repo-key.asc" -o /etc/apt/keyrings/denial.asc
+  cat > /etc/apt/sources.list.d/denial.sources <<'DENIALEOF'
+Types: deb
+URIs: https://packages.denialwm.org/apt
+Suites: trixie
+Components: main
+Architectures: arm64
+Signed-By: /etc/apt/keyrings/denial.asc
+DENIALEOF
+  apt-get update
+  apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confold" denial
+  systemctl enable denial.service || true
+elif [ "${PROFILE}" = "phosh" ]; then
   systemctl enable phosh.service || true
 fi
 

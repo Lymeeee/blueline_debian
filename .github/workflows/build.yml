@@ -23,11 +23,12 @@ on:
           - trixie
           - sid
       profile:
-        description: 'Desktop/CLI profile (phosh recommended for 4GB RAM)'
+        description: 'Desktop/CLI profile (denial default; phosh/sway/gnome/cli also available)'
         required: true
-        default: 'phosh'
+        default: 'denial'
         type: choice
         options:
+          - denial
           - phosh
           - cli
           - sway
@@ -45,7 +46,7 @@ permissions:
 env:
   KERNEL_TAG: ${{ inputs.kernel_tag || 'sdm845-7.3.7-r0' }}
   DEBIAN_SUITE: ${{ inputs.debian_suite || 'trixie' }}
-  PROFILE: ${{ inputs.profile || 'phosh' }}
+  PROFILE: ${{ inputs.profile || 'denial' }}
 
 jobs:
   build-kernel:
@@ -79,7 +80,7 @@ jobs:
           retention-days: 14
 
   build-image:
-    name: Build Debian ${{ inputs.debian_suite || 'trixie' }} (${{ inputs.profile || 'phosh' }})
+    name: Build Debian ${{ inputs.debian_suite || 'trixie' }} (${{ inputs.profile || 'denial' }})
     needs: build-kernel
     if: ${{ !cancelled() && (needs.build-kernel.result == 'success' || needs.build-kernel.result == 'skipped') }}
     runs-on: ubuntu-24.04-arm

@@ -9,7 +9,7 @@ KERNEL_GZ="${1:?Usage: $0 <Image.gz> <sdm845-google-blueline.dtb> <initrd.img> <
 DTB_FILE="${2:?Missing dtb path}"
 INITRD_FILE="${3:?Missing initrd path}"
 OUT_BOOTIMG="${4:?Missing output boot.img path}"
-CMDLINE="${5:-root=LABEL=DEBIAN_ROOT rw rootwait console=tty0 console=ttyMSM0,115200n8}"
+CMDLINE="${5:-root=LABEL=DEBIAN_ROOT rw rootwait console=tty0 console=ttyMSM0,115200n8 fbcon=rotate:3 video=DSI-1:panel_orientation=left_side_up}"
 
 python3 - "${KERNEL_GZ}" "${DTB_FILE}" "${INITRD_FILE}" "${OUT_BOOTIMG}" "${CMDLINE}" <<'PYEOF'
 import hashlib

@@ -1,0 +1,34 @@
+[Unit]
+Description=Denial Wayland Compositor Session
+After=systemd-user-sessions.service dbus.socket plymouth-quit-wait.service
+Conflicts=getty@tty1.service phosh.service
+Before=graphical.target
+ConditionPathExists=/dev/tty0
+
+[Service]
+Environment=LANG=en_US.UTF-8
+Environment=XDG_SESSION_TYPE=wayland
+Environment=XDG_CURRENT_DESKTOP=Denial
+Environment=XDG_SESSION_DESKTOP=denial
+ExecStart=/usr/bin/denial-session
+ExecStartPost=+/usr/bin/chvt 7
+User=debian
+PAMName=login
+WorkingDirectory=~
+Restart=always
+RestartSec=3s
+
+TTYPath=/dev/tty7
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+
+StandardInput=tty-fail
+StandardOutput=journal
+StandardError=journal
+
+UtmpIdentifier=tty7
+UtmpMode=user
+
+[Install]
+WantedBy=graphical.target
