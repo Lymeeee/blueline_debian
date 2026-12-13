@@ -41,7 +41,7 @@ on:
 
 permissions:
   actions: read
-  contents: read
+  contents: write
 
 env:
   KERNEL_TAG: ${{ inputs.kernel_tag || 'sdm845-7.3.7-r0' }}
@@ -123,7 +123,11 @@ jobs:
         env:
           SUITE: ${{ env.DEBIAN_SUITE }}
           PROFILE: ${{ env.PROFILE }}
+          KERNEL_TAG: ${{ env.KERNEL_TAG }}
+          OTA_COMMIT: ${{ github.sha }}
         run: |
+          OTA_VERSION="$(date -u +%Y.%m.%d)-${GITHUB_SHA:0:7}"
+          export OTA_VERSION
           chmod +x rootfs/build-rootfs.sh rootfs/pack-bootimg.sh
           sudo -E ./rootfs/build-rootfs.sh
 
@@ -133,3 +137,111 @@ jobs:
           name: blueline-debian-${{ env.DEBIAN_SUITE }}-${{ env.PROFILE }}
           path: out/images/*
           retention-days: 14
+
+  publish-ota:
+    name: Publish OTA Release (boot.img + .deb + manifest.json)
+    needs: [build-kernel, build-image]
+    if: ${{ !cancelled() && needs.build-image.result == 'success' && (needs.build-kernel.result == 'success' || needs.build-kernel.result == 'skipped') }}
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 10
+
+      - name: Download kernel artifacts (from current run)
+        if: ${{ !inputs.reuse_kernel_run_id }}
+        uses: actions/download-artifact@v4
+        with:
+          name: blueline-kernel-${{ env.KERNEL_TAG }}
+          path: out/kernel
+
+      - name: Download kernel artifacts (reused from previous run)
+        if: ${{ inputs.reuse_kernel_run_id != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p out/kernel
+          gh run download "${{ inputs.reuse_kernel_run_id }}" \
+            --name "blueline-kernel-${{ env.KERNEL_TAG }}" \
+            --dir out/kernel
+
+      - name: Download image artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: blueline-debian-${{ env.DEBIAN_SUITE }}-${{ env.PROFILE }}
+          path: out/images
+
+      - name: Package blueline-overlay .deb and generate OTA manifest.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KERNEL_TAG: ${{ env.KERNEL_TAG }}
+          PROFILE: ${{ env.PROFILE }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          OTA_VERSION="$(date -u +%Y.%m.%d)-${SHORT_SHA}"
+          TAG_NAME="ota-${OTA_VERSION}"
+          mkdir -p out/ota
+
+          chmod +x rootfs/pack-overlay-deb.sh
+          ./rootfs/pack-overlay-deb.sh "${OTA_VERSION}" out/ota
+
+          BOOT_IMG="out/images/blueline-boot-${PROFILE}.img"
+          KERNEL_DEB="$(find out/kernel -maxdepth 1 -type f -name 'linux-image-*.deb' ! -name '*-dbg_*.deb' | head -n1)"
+          OVERLAY_DEB="out/ota/blueline-overlay_${OTA_VERSION}_arm64.deb"
+
+          cp -v "${BOOT_IMG}" out/ota/
+          cp -v "${KERNEL_DEB}" out/ota/
+
+          CHANGELOG="$(git log -n 5 --pretty=format:'- %h %s')"
+
+          python3 - "${OTA_VERSION}" "${TAG_NAME}" "${SHORT_SHA}" "${KERNEL_TAG}" "${PROFILE}" \
+            "${GITHUB_REPOSITORY}" "${CHANGELOG}" \
+            "out/ota/$(basename "${BOOT_IMG}")" \
+            "out/ota/$(basename "${KERNEL_DEB}")" \
+            "${OVERLAY_DEB}" <<'PYEOF'
+          import hashlib, json, os, sys
+          from datetime import datetime, timezone
+          from pathlib import Path
+
+          ver, tag, sha, ktag, profile, repo, changelog = sys.argv[1:8]
+          boot_path = Path(sys.argv[8])
+          deb_paths = [Path(p) for p in sys.argv[9:]]
+          base_url = f"https://github.com/{repo}/releases/download/{tag}"
+
+          def meta(p: Path) -> dict:
+              h = hashlib.sha256()
+              with p.open("rb") as f:
+                  for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                      h.update(chunk)
+              return {
+                  "filename": p.name,
+                  "url": f"{base_url}/{p.name}",
+                  "sha256": h.hexdigest(),
+                  "size": p.stat().st_size,
+              }
+
+          manifest = {
+              "version": ver,
+              "commit": sha,
+              "kernel_tag": ktag,
+              "profile": profile,
+              "published_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "changelog": changelog,
+              "boot": meta(boot_path),
+              "debs": [meta(p) for p in deb_paths],
+          }
+          Path("out/ota/manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          PYEOF
+
+          cat out/ota/manifest.json
+
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" out/ota/* --clobber
+          else
+            gh release create "${TAG_NAME}" out/ota/* \
+              --title "Blueline OTA ${OTA_VERSION}" \
+              --notes "${CHANGELOG}" \
+              --latest
+          fi

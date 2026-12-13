@@ -1,0 +1,115 @@
+#!/usr/bin/env bash
+# Privileged OTA installer invoked via pkexec by blueline-ota.
+# Verifies SHA256 + ANDROID! boot magic, installs .deb packages, and flashes
+# boot.img directly to the currently active boot slot.
+set -euo pipefail
+
+if [ "$#" -ne 2 ]; then
+  echo "Usage: $0 <manifest.json> <download_dir>" >&2
+  exit 1
+fi
+
+MANIFEST="$1"
+DL_DIR="$2"
+
+if [ ! -f "${MANIFEST}" ] || [ ! -d "${DL_DIR}" ]; then
+  echo "ERROR: manifest or download directory does not exist" >&2
+  exit 1
+fi
+
+# Detect active A/B slot suffix (_a or _b)
+SLOT=""
+for token in $(cat /proc/cmdline); do
+  case "${token}" in
+    androidboot.slot_suffix=*)
+      SLOT="${token#androidboot.slot_suffix=}"
+      ;;
+  esac
+done
+
+if [ -z "${SLOT}" ] && command -v qbootctl >/dev/null 2>&1; then
+  SLOT="$(qbootctl -c 2>/dev/null | grep -oE '_[ab]' | head -n1 || true)"
+fi
+
+if [ "${SLOT}" != "_a" ] && [ "${SLOT}" != "_b" ]; then
+  echo "ERROR: unable to determine active boot slot (got '${SLOT}')" >&2
+  exit 1
+fi
+
+BOOT_DEV="/dev/disk/by-partlabel/boot${SLOT}"
+if [ ! -b "${BOOT_DEV}" ]; then
+  echo "ERROR: target boot block device not found: ${BOOT_DEV}" >&2
+  exit 1
+fi
+
+# Parse manifest, re-verify SHA256 of all files, and check ANDROID! magic on boot.img
+eval "$(python3 - "${MANIFEST}" "${DL_DIR}" "${BOOT_DEV}" <<'PYEOF'
+import hashlib, json, os, shlex, sys
+from pathlib import Path
+
+manifest_path, dl_dir, boot_dev = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+def check_item(item):
+    fname = os.path.basename(item["filename"])
+    p = dl_dir / fname
+    if not p.is_file():
+        raise SystemExit(f"ERROR: missing file {p}")
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    actual = h.hexdigest().lower()
+    expected = item["sha256"].lower()
+    if actual != expected:
+        raise SystemExit(f"ERROR: SHA256 mismatch for {fname}: {actual} != {expected}")
+    return str(p)
+
+boot_file = ""
+if manifest.get("boot"):
+    boot_file = check_item(manifest["boot"])
+    with open(boot_file, "rb") as f:
+        magic = f.read(8)
+    if magic != b"ANDROID!":
+        raise SystemExit(f"ERROR: {boot_file} does not have ANDROID! boot magic")
+    size = os.path.getsize(boot_file)
+    if size < 4 * 1024 * 1024 or size > 64 * 1024 * 1024:
+        raise SystemExit(f"ERROR: unexpected boot.img size: {size} bytes")
+
+deb_files = [check_item(d) for d in manifest.get("debs", [])]
+
+print(f"BOOT_FILE={shlex.quote(boot_file)}")
+print("DEB_FILES=(" + " ".join(shlex.quote(d) for d in deb_files) + ")")
+PYEOF
+)"
+
+# 1. Install .deb packages first (if dpkg fails, boot partition stays untouched)
+if [ "${#DEB_FILES[@]}" -gt 0 ]; then
+  echo "==> Installing ${#DEB_FILES[@]} .deb package(s)..."
+  DEBIAN_FRONTEND=noninteractive dpkg -i "${DEB_FILES[@]}"
+fi
+
+# 2. Flash boot.img to active boot slot
+if [ -n "${BOOT_FILE}" ]; then
+  echo "==> Flashing $(basename "${BOOT_FILE}") to ${BOOT_DEV}..."
+  dd if="${BOOT_FILE}" of="${BOOT_DEV}" bs=4M conv=fsync status=none
+fi
+
+# 3. Record installed OTA version metadata
+python3 - "${MANIFEST}" <<'PYEOF'
+import json, sys
+from pathlib import Path
+
+m = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+out = {
+    "version": m.get("version", "unknown"),
+    "commit": m.get("commit", ""),
+    "kernel_tag": m.get("kernel_tag", ""),
+    "profile": m.get("profile", ""),
+    "published_at": m.get("published_at", ""),
+}
+Path("/etc/blueline-ota-version").write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+PYEOF
+
+sync
+echo "==> OTA update applied successfully."

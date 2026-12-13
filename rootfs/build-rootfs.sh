@@ -82,6 +82,10 @@ case "${PROFILE}" in
       xdg-desktop-portal
       xdg-desktop-portal-gtk
       polkitd
+      pkexec
+      python3-gi
+      gir1.2-gtk-4.0
+      gir1.2-adw-1
       fonts-noto-cjk
       fonts-dejavu
     )
@@ -96,6 +100,10 @@ case "${PROFILE}" in
       firefox-esr
       gnome-snapshot
       pipewire-audio
+      pkexec
+      python3-gi
+      gir1.2-gtk-4.0
+      gir1.2-adw-1
       fonts-noto-cjk
       fonts-dejavu
     )
@@ -108,6 +116,11 @@ case "${PROFILE}" in
       wmenu
       seatd
       pipewire-audio
+      polkitd
+      pkexec
+      python3-gi
+      gir1.2-gtk-4.0
+      gir1.2-adw-1
       fonts-noto-cjk
       fonts-dejavu
     )
@@ -118,6 +131,10 @@ case "${PROFILE}" in
       gnome-core
       gdm3
       pipewire-audio
+      pkexec
+      python3-gi
+      gir1.2-gtk-4.0
+      gir1.2-adw-1
       fonts-noto-cjk
       fonts-dejavu
     )
@@ -142,9 +159,20 @@ mmdebstrap \
 
 echo "==> Applying overlay configuration..."
 cp -a "${SCRIPT_DIR}/overlay/." "${ROOTFS_DIR}/"
+chmod +x "${ROOTFS_DIR}/usr/local/bin/blueline-ota"
+chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-ota-apply"
 chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-usb-gadget.sh"
 chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-wifi-fix.sh"
 chmod +x "${ROOTFS_DIR}/usr/lib/systemd/system-sleep/blueline-resume.sh"
+cat > "${ROOTFS_DIR}/etc/blueline-ota-version" <<EOF
+{
+  "version": "${OTA_VERSION:-dev}",
+  "commit": "${OTA_COMMIT:-}",
+  "kernel_tag": "${KERNEL_TAG:-}",
+  "profile": "${PROFILE}",
+  "published_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+}
+EOF
 mkdir -p "${ROOTFS_DIR}/usr/share/alsa/ucm2/conf.d/sdm845"
 ln -sf "../../Google/blueline/Pixel 3.conf" "${ROOTFS_DIR}/usr/share/alsa/ucm2/conf.d/sdm845/Pixel 3.conf"
 ln -sf "../../Google/blueline/Pixel 3.conf" "${ROOTFS_DIR}/usr/share/alsa/ucm2/conf.d/sdm845/P3.conf"

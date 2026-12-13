@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""Blueline Debian OTA Updater (GTK4 + libadwaita)."""
+
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk  # noqa: E402
+
+APP_ID = "org.blueline.ota"
+DEFAULT_MANIFEST_URL = (
+    "https://github.com/Lymeeee/blueline_debian/releases/latest/download/manifest.json"
+)
+VERSION_FILE = Path("/etc/blueline-ota-version")
+CONFIG_FILE = Path("/etc/blueline-ota.conf")
+HELPER_PATH = "/usr/local/sbin/blueline-ota-apply"
+
+
+def read_local_version() -> dict:
+    info = {
+        "version": "unknown",
+        "commit": "",
+        "kernel_tag": "",
+        "profile": "",
+        "kernel_release": platform.release(),
+        "slot": detect_active_slot(),
+    }
+    if VERSION_FILE.is_file():
+        try:
+            data = json.loads(VERSION_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                info.update({k: v for k, v in data.items() if v is not None})
+        except Exception:
+            pass
+    return info
+
+
+def detect_active_slot() -> str:
+    try:
+        cmdline = Path("/proc/cmdline").read_text(encoding="utf-8")
+        for token in cmdline.split():
+            if token.startswith("androidboot.slot_suffix="):
+                return token.split("=", 1)[1].strip()
+    except Exception:
+        pass
+    return "unknown"
+
+
+def read_manifest_url() -> str:
+    url = os.environ.get("BLUELINE_OTA_MANIFEST_URL", "").strip()
+    if url:
+        return url
+    if CONFIG_FILE.is_file():
+        try:
+            for line in CONFIG_FILE.read_text(encoding="utf-8").splitlines():
+                line = line.strip()
+                if line.startswith("manifest_url="):
+                    val = line.split("=", 1)[1].strip()
+                    if val:
+                        return val
+        except Exception:
+            pass
+    return DEFAULT_MANIFEST_URL
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+class OtaWindow(Adw.ApplicationWindow):
+    def __init__(self, app: Adw.Application):
+        super().__init__(application=app, title="系统更新 (Blueline OTA)")
+        self.set_default_size(460, 620)
+
+        self.local_info = read_local_version()
+        self.manifest_url = read_manifest_url()
+        self.remote_manifest: dict | None = None
+        self.busy = False
+        self.update_applied = False
+
+        # Main layout
+        toolbar_view = Adw.ToolbarView()
+        self.set_content(toolbar_view)
+
+        header = Adw.HeaderBar()
+        self.refresh_btn = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
+        self.refresh_btn.set_tooltip_text("检查更新")
+        self.refresh_btn.connect("clicked", lambda *_: self.check_updates())
+        header.pack_end(self.refresh_btn)
+        toolbar_view.add_top_bar(header)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        toolbar_view.set_content(scroll)
+
+        clamp = Adw.Clamp()
+        clamp.set_maximum_size(600)
+        clamp.set_margin_top(16)
+        clamp.set_margin_bottom(24)
+        clamp.set_margin_start(16)
+        clamp.set_margin_end(16)
+        scroll.set_child(clamp)
+
+        root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        clamp.set_child(root_box)
+
+        # Status banner
+        self.status_page = Adw.StatusPage()
+        self.status_page.set_vexpand(False)
+        self.status_page.set_icon_name("software-update-available-symbolic")
+        self.status_page.set_title("Blueline 系统更新")
+        self.status_page.set_description("点击右上角刷新或下方按钮检查更新")
+        root_box.append(self.status_page)
+
+        # Progress bar + label (hidden until active)
+        self.progress_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.progress_box.set_visible(False)
+        self.progress_bar = Gtk.ProgressBar()
+        self.progress_bar.set_show_text(True)
+        self.progress_label = Gtk.Label(label="")
+        self.progress_label.set_xalign(0.0)
+        self.progress_label.add_css_class("dim-label")
+        self.progress_box.append(self.progress_bar)
+        self.progress_box.append(self.progress_label)
+        root_box.append(self.progress_box)
+
+        # Action button
+        btn_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        btn_box.set_halign(Gtk.Align.CENTER)
+        self.action_btn = Gtk.Button(label="检查更新")
+        self.action_btn.add_css_class("suggested-action")
+        self.action_btn.add_css_class("pill")
+        self.action_btn.connect("clicked", self.on_action_clicked)
+        btn_box.append(self.action_btn)
+        root_box.append(btn_box)
+
+        # Version details group
+        info_group = Adw.PreferencesGroup(title="版本信息")
+        self.row_current = Adw.ActionRow(title="当前版本")
+        self.row_current.set_subtitle(self._format_local_subtitle())
+        info_group.add(self.row_current)
+
+        self.row_latest = Adw.ActionRow(title="最新版本")
+        self.row_latest.set_subtitle("未检查")
+        info_group.add(self.row_latest)
+
+        self.row_slot = Adw.ActionRow(title="当前启动槽位")
+        self.row_slot.set_subtitle(f"boot{self.local_info['slot']}")
+        info_group.add(self.row_slot)
+        root_box.append(info_group)
+
+        # Changelog group
+        self.changelog_group = Adw.PreferencesGroup(title="更新日志")
+        self.changelog_group.set_visible(False)
+        self.changelog_label = Gtk.Label(label="")
+        self.changelog_label.set_wrap(True)
+        self.changelog_label.set_xalign(0.0)
+        self.changelog_label.set_selectable(True)
+        self.changelog_label.set_margin_top(8)
+        self.changelog_label.set_margin_bottom(8)
+        self.changelog_label.set_margin_start(12)
+        self.changelog_label.set_margin_end(12)
+        changelog_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        changelog_card.add_css_class("card")
+        changelog_card.append(self.changelog_label)
+        self.changelog_group.add(changelog_card)
+        root_box.append(self.changelog_group)
+
+        # Auto-check on startup
+        GLib.idle_add(self.check_updates)
+
+    def _format_local_subtitle(self) -> str:
+        ver = self.local_info.get("version", "unknown")
+        krel = self.local_info.get("kernel_release", "")
+        return f"{ver}  ({krel})" if krel else ver
+
+    def _set_busy(self, busy: bool, show_progress: bool = False):
+        self.busy = busy
+        self.refresh_btn.set_sensitive(not busy)
+        self.action_btn.set_sensitive(not busy)
+        self.progress_box.set_visible(show_progress)
+
+    def on_action_clicked(self, *_):
+        if self.busy:
+            return
+        if self.update_applied:
+            self.reboot_device()
+        elif self.remote_manifest is not None:
+            self.start_ota_install()
+        else:
+            self.check_updates()
+
+    def check_updates(self):
+        if self.busy:
+            return False
+        self._set_busy(True, show_progress=True)
+        self.progress_bar.pulse()
+        self.progress_bar.set_text("检查中...")
+        self.progress_label.set_text(self.manifest_url)
+        self.status_page.set_description("正在从 GitHub Release 获取版本信息...")
+
+        def worker():
+            try:
+                req = urllib.request.Request(
+                    self.manifest_url,
+                    headers={"User-Agent": "blueline-ota/1.0"},
+                )
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                GLib.idle_add(self._on_check_success, data)
+            except Exception as exc:
+                GLib.idle_add(self._on_check_error, str(exc))
+
+        threading.Thread(target=worker, daemon=True).start()
+        return False
+
+    def _on_check_success(self, manifest: dict):
+        self.remote_manifest = manifest
+        remote_ver = str(manifest.get("version", "unknown"))
+        published = str(manifest.get("published_at", ""))
+        changelog = str(manifest.get("changelog", "")).strip()
+
+        self.row_latest.set_subtitle(
+            f"{remote_ver}  ({published})" if published else remote_ver
+        )
+        if changelog:
+            self.changelog_label.set_text(changelog)
+            self.changelog_group.set_visible(True)
+
+        local_ver = self.local_info.get("version", "unknown")
+        if local_ver != "unknown" and local_ver == remote_ver:
+            self.status_page.set_icon_name("emblem-ok-symbolic")
+            self.status_page.set_title("已是最新版本")
+            self.status_page.set_description(f"当前版本 {local_ver} 与云端一致")
+            self.action_btn.set_label("重新刷入此版本")
+        else:
+            self.status_page.set_icon_name("software-update-available-symbolic")
+            self.status_page.set_title(f"发现新版本 {remote_ver}")
+            self.status_page.set_description("将下载新内核、驱动包并写入当前 boot 槽位")
+            self.action_btn.set_label("下载并安装")
+
+        self._set_busy(False, show_progress=False)
+
+    def _on_check_error(self, err: str):
+        self.remote_manifest = None
+        self.status_page.set_icon_name("dialog-warning-symbolic")
+        self.status_page.set_title("检查更新失败")
+        self.status_page.set_description(err)
+        self.action_btn.set_label("重试检查")
+        self._set_busy(False, show_progress=False)
+
+    def start_ota_install(self):
+        manifest = self.remote_manifest
+        if not manifest:
+            return
+        self._set_busy(True, show_progress=True)
+        self.status_page.set_icon_name("folder-download-symbolic")
+        self.status_page.set_title("正在下载更新包")
+        self.status_page.set_description("请保持网络连接，下载完成后会自动校验 SHA256")
+
+        def worker():
+            tmpdir = Path(tempfile.mkdtemp(prefix="blueline-ota-"))
+            try:
+                manifest_path = tmpdir / "manifest.json"
+                manifest_path.write_text(
+                    json.dumps(manifest, indent=2), encoding="utf-8"
+                )
+
+                items = []
+                if "boot" in manifest and manifest["boot"]:
+                    items.append(manifest["boot"])
+                for deb in manifest.get("debs", []):
+                    items.append(deb)
+
+                total_files = len(items)
+                if total_files == 0:
+                    raise RuntimeError("manifest.json 中未包含可安装文件")
+
+                for idx, item in enumerate(items, start=1):
+                    fname = item["filename"]
+                    url = item["url"]
+                    expected_sha = item["sha256"].lower()
+                    dest = tmpdir / fname
+
+                    GLib.idle_add(
+                        self._update_progress,
+                        0.0,
+                        f"({idx}/{total_files}) 正在下载 {fname}...",
+                    )
+                    self._download_file(url, dest, idx, total_files, fname)
+
+                    GLib.idle_add(
+                        self._update_progress,
+                        1.0,
+                        f"({idx}/{total_files}) 正在校验 SHA256: {fname}...",
+                    )
+                    actual_sha = sha256_file(dest).lower()
+                    if actual_sha != expected_sha:
+                        raise RuntimeError(
+                            f"{fname} SHA256 校验失败\n期望: {expected_sha}\n实际: {actual_sha}"
+                        )
+
+                GLib.idle_add(self._on_entering_apply)
+                proc = subprocess.run(
+                    ["pkexec", HELPER_PATH, str(manifest_path), str(tmpdir)],
+                    capture_output=True,
+                    text=True,
+                )
+                if proc.returncode != 0:
+                    msg = (proc.stderr or proc.stdout or f"退出码 {proc.returncode}").strip()
+                    raise RuntimeError(f"安装失败:\n{msg}")
+
+                GLib.idle_add(self._on_install_success, manifest)
+            except Exception as exc:
+                GLib.idle_add(self._on_install_error, str(exc))
+            finally:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _download_file(
+        self, url: str, dest: Path, idx: int, total_files: int, fname: str
+    ):
+        req = urllib.request.Request(url, headers={"User-Agent": "blueline-ota/1.0"})
+        with urllib.request.urlopen(req, timeout=60) as resp, dest.open("wb") as out:
+            total_bytes = int(resp.headers.get("Content-Length", "0") or 0)
+            downloaded = 0
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                downloaded += len(chunk)
+                if total_bytes > 0:
+                    frac = min(1.0, downloaded / total_bytes)
+                    mb_done = downloaded / (1024 * 1024)
+                    mb_total = total_bytes / (1024 * 1024)
+                    GLib.idle_add(
+                        self._update_progress,
+                        frac,
+                        f"({idx}/{total_files}) {fname}  {mb_done:.1f} / {mb_total:.1f} MB",
+                    )
+
+    def _update_progress(self, fraction: float, text: str):
+        self.progress_bar.set_fraction(fraction)
+        self.progress_bar.set_text(f"{int(fraction * 100)}%")
+        self.progress_label.set_text(text)
+
+    def _on_entering_apply(self):
+        self.status_page.set_icon_name("system-software-install-symbolic")
+        self.status_page.set_title("正在安装更新")
+        self.status_page.set_description("请在弹窗中输入密码授权，安装期间请勿断电")
+        self.progress_bar.pulse()
+        self.progress_bar.set_text("安装中...")
+        self.progress_label.set_text("正在安装 .deb 并写入当前 boot 分区...")
+
+    def _on_install_success(self, manifest: dict):
+        self.update_applied = True
+        self.local_info = read_local_version()
+        self.row_current.set_subtitle(self._format_local_subtitle())
+        self.status_page.set_icon_name("emblem-ok-symbolic")
+        self.status_page.set_title("更新安装完成")
+        self.status_page.set_description(
+            f"版本 {manifest.get('version', '')} 已写入当前 boot 槽位，重启后生效"
+        )
+        self.action_btn.set_label("立即重启")
+        self._set_busy(False, show_progress=False)
+
+    def _on_install_error(self, err: str):
+        self.status_page.set_icon_name("dialog-error-symbolic")
+        self.status_page.set_title("更新失败")
+        self.status_page.set_description(err)
+        self.action_btn.set_label("重试安装")
+        self._set_busy(False, show_progress=False)
+
+    def reboot_device(self):
+        subprocess.Popen(["systemctl", "reboot"])
+
+
+class OtaApplication(Adw.Application):
+    def __init__(self):
+        super().__init__(
+            application_id=APP_ID, flags=Gio.ApplicationFlags.FLAGS_NONE
+        )
+
+    def do_activate(self):
+        win = self.props.active_window
+        if not win:
+            win = OtaWindow(self)
+        win.present()
+
+
+def main() -> int:
+    app = OtaApplication()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
