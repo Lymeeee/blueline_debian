@@ -1,0 +1,12 @@
+[Unit]
+Description=Load ath10k_snoc Wi-Fi after Qualcomm modem stabilizes on Pixel 3
+After=rmtfs.service pd-mapper.service tqftpserv.service NetworkManager.service
+Wants=rmtfs.service pd-mapper.service tqftpserv.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/blueline-wifi-fix.sh
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -143,10 +143,13 @@ mmdebstrap \
 echo "==> Applying overlay configuration..."
 cp -a "${SCRIPT_DIR}/overlay/." "${ROOTFS_DIR}/"
 chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-usb-gadget.sh"
+chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-wifi-fix.sh"
 chmod +x "${ROOTFS_DIR}/usr/lib/systemd/system-sleep/blueline-resume.sh"
 mkdir -p "${ROOTFS_DIR}/usr/share/alsa/ucm2/conf.d/sdm845"
 ln -sf "../../Google/blueline/Pixel 3.conf" "${ROOTFS_DIR}/usr/share/alsa/ucm2/conf.d/sdm845/Pixel 3.conf"
 ln -sf "../../Google/blueline/Pixel 3.conf" "${ROOTFS_DIR}/usr/share/alsa/ucm2/conf.d/sdm845/P3.conf"
+ln -sf "../../Google/blueline/Pixel 3.conf" "${ROOTFS_DIR}/usr/share/alsa/ucm2/conf.d/sdm845/Google Pixel 3.conf"
+ln -sf "../../Google/blueline/Pixel 3.conf" "${ROOTFS_DIR}/usr/share/alsa/ucm2/conf.d/sdm845/G3.conf"
 
 echo "==> Installing Pixel 3 (blueline) firmware blobs into /lib/firmware..."
 FW_CACHE="${WORK_DIR}/fw-cache"
@@ -256,6 +259,7 @@ systemctl enable zramswap || true
 systemctl enable blueline-usb-gadget.service || true
 systemctl enable blueline-resize-rootfs.service || true
 systemctl enable blueline-camera-fix.service || true
+systemctl enable blueline-wifi-fix.service || true
 systemctl enable droid-juicer.service || true
 systemctl enable rmtfs.service || true
 systemctl enable pd-mapper.service || true

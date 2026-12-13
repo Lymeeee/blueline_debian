@@ -1,0 +1,69 @@
+From: blueline-ci <blueline-ci@github-actions>
+Subject: [PATCH] ASoC: qcom: sdm845: add CS35L36 TDM DAI format and sysclk support
+
+Pixel 3 (blueline) uses dual Cirrus Logic CS35L36 speaker amplifiers on
+QUATERNARY_TDM_RX_0. cs35l36_set_dai_fmt() rejects SND_SOC_DAIFMT_DSP_B
+and requires SND_SOC_DAIFMT_CONT/GATED with DSP_A, and cs35l36 does not
+implement set_tdm_slot().
+
+Handle cs35l36-pcm in sdm845_snd_startup() and sdm845_tdm_snd_hw_params()
+by setting DSP_A + CONT + NB_NF format and locking CS35L36 PLL to the
+6.144 MHz TDM BCLK.
+---
+--- a/sound/soc/qcom/sdm845.c
++++ b/sound/soc/qcom/sdm845.c
+@@ -147,6 +147,25 @@
+ 	}
+ 
+ 	for_each_rtd_codec_dais(rtd, j, codec_dai) {
++		if (!strcmp(codec_dai->name, "cs35l36-pcm")) {
++			ret = snd_soc_component_set_sysclk(
++					codec_dai->component, 0, 0,
++					TDM_BCLK_RATE, SND_SOC_CLOCK_IN);
++			if (ret < 0) {
++				dev_err(rtd->dev,
++					"cs35l36 component sysclk err:%d\n",
++					ret);
++				return ret;
++			}
++			ret = snd_soc_dai_set_sysclk(codec_dai, 0,
++					TDM_BCLK_RATE, SND_SOC_CLOCK_IN);
++			if (ret < 0) {
++				dev_err(rtd->dev,
++					"cs35l36 dai sysclk err:%d\n", ret);
++				return ret;
++			}
++			continue;
++		}
+ 
+ 		if (!strcmp(codec_dai->component->name_prefix, "Left")) {
+ 			ret = snd_soc_dai_set_tdm_slot(
+@@ -386,11 +405,18 @@
+ 		codec_dai_fmt |= SND_SOC_DAIFMT_IB_NF | SND_SOC_DAIFMT_DSP_B;
+ 
+ 		for_each_rtd_codec_dais(rtd, j, codec_dai) {
++			unsigned int dai_fmt = codec_dai_fmt;
++
++			if (!strcmp(codec_dai->name, "cs35l36-pcm"))
++				dai_fmt = SND_SOC_DAIFMT_CBC_CFC |
++					  SND_SOC_DAIFMT_CONT |
++					  SND_SOC_DAIFMT_DSP_A |
++					  SND_SOC_DAIFMT_NB_NF;
+ 
+ 			if (!strcmp(codec_dai->component->name_prefix,
+ 				    "Left")) {
+ 				ret = snd_soc_dai_set_fmt(
+-						codec_dai, codec_dai_fmt);
++						codec_dai, dai_fmt);
+ 				if (ret < 0) {
+ 					dev_err(rtd->dev,
+ 						"Left TDM fmt err:%d\n", ret);
+@@ -401,7 +427,7 @@
+ 			if (!strcmp(codec_dai->component->name_prefix,
+ 				    "Right")) {
+ 				ret = snd_soc_dai_set_fmt(
+-						codec_dai, codec_dai_fmt);
++						codec_dai, dai_fmt);
+ 				if (ret < 0) {
+ 					dev_err(rtd->dev,
+ 						"Right TDM slot err:%d\n", ret);
