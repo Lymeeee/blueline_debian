@@ -23,8 +23,8 @@ jobs:
           apt-get install -y --no-install-recommends \
             build-essential meson ninja-build pkg-config git ca-certificates \
             libglib2.0-dev libgudev-1.0-dev libqmi-glib-dev libqrtr-glib-dev \
-            libprotobuf-c-dev protobuf-c-compiler libpolkit-gobject-1-dev \
-            systemd udev
+            libprotobuf-c-dev protobuf-c-compiler protobuf-compiler \
+            libpolkit-gobject-1-dev libsystemd-dev systemd udev
 
       - name: Build libssc
         run: |
