@@ -1,0 +1,45 @@
+--- a/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
++++ b/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
+@@ -91,3 +91,42 @@
+ &wifi {
+ 	qcom,calibration-variant = "Google_blueline";
+ };
++
++&i2c5 {
++	clock-frequency = <1000000>;
++	status = "okay";
++
++	haptics: cs40l20@43 {
++		compatible = "cirrus,cs40l20";
++		reg = <0x43>;
++		reset-gpios = <&tlmm 87 GPIO_ACTIVE_HIGH>;
++		cirrus,boost-ind-nanohenry = <1000>;
++		cirrus,boost-cap-microfarad = <4>;
++		cirrus,boost-ipk-milliamp = <4500>;
++		cirrus,f0-default = <2514000>;
++		cirrus,redc-default = <327728>;
++	};
++};
++
++&i2c10 {
++	clock-frequency = <400000>;
++	status = "okay";
++
++	wireless_charger: p9221@61 {
++		compatible = "idt,p9221";
++		reg = <0x61>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <124 IRQ_TYPE_LEVEL_LOW>;
++		idt,irq-gpios = <&tlmm 124 GPIO_ACTIVE_LOW>;
++		idt,det-gpios = <&tlmm 36 GPIO_ACTIVE_LOW>;
++		idt,qien-gpios = <&tlmm 122 GPIO_ACTIVE_LOW>;
++		idt,slct-gpios = <&tlmm 37 GPIO_ACTIVE_HIGH>;
++	};
++};
++
++&slpi_pas {
++	firmware-name = "qcom/sdm845/Google/blueline/slpi.mbn";
++	memory-region = <&slpi_mem>;
++
++	status = "okay";
++};

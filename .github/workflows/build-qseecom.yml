@@ -6,6 +6,7 @@ on:
       - feat/fingerprint-qseecom
     paths:
       - 'fingerprint/**'
+      - 'drivers/**'
       - 'kernel/**'
       - '.github/workflows/build-qseecom.yml'
   workflow_dispatch:
@@ -62,7 +63,7 @@ jobs:
 
   build-kernel-qseecom:
     name: Build Full Kernel + qcom_qseecom_mobile (${{ inputs.kernel_tag || 'sdm845-7.3.7-r0' }})
-    if: ${{ inputs.full_kernel != 'false' }}
+    if: ${{ inputs.full_kernel == 'true' }}
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
@@ -114,6 +115,10 @@ jobs:
           KSRC="${PWD}/work/kbuild/linux-${KERNEL_TAG}"
 
           cd "${KSRC}"
+          for p in "${GITHUB_WORKSPACE}/kernel/patches/"*.patch; do
+            echo "==> Applying $(basename "$p")"
+            patch -p1 --forward < "$p"
+          done
           cp "${GITHUB_WORKSPACE}/kernel/config-sdm845.aarch64" .config
           ./scripts/kconfig/merge_config.sh -m .config "${GITHUB_WORKSPACE}/kernel/debian-blueline.fragment"
 
@@ -131,14 +136,19 @@ jobs:
           make olddefconfig
 
           make -j"$(nproc)" modules_prepare
+          make -j"$(nproc)" qcom/sdm845-google-blueline.dtb
           make -j"$(nproc)" KBUILD_MODPOST_WARN=1 M="${GITHUB_WORKSPACE}/fingerprint/qcom-qseecom-mobile" modules
+          make -j"$(nproc)" KBUILD_MODPOST_WARN=1 M="${GITHUB_WORKSPACE}/drivers/p9221-blueline" modules
 
           cp -v "${GITHUB_WORKSPACE}/fingerprint/qcom-qseecom-mobile/qcom_qseecom_mobile.ko" "${GITHUB_WORKSPACE}/out/fingerprint/"
+          cp -v "${GITHUB_WORKSPACE}/drivers/p9221-blueline/p9221_blueline.ko" "${GITHUB_WORKSPACE}/out/fingerprint/"
+          cp -v arch/arm64/boot/dts/qcom/sdm845-google-blueline.dtb "${GITHUB_WORKSPACE}/out/fingerprint/"
           modinfo "${GITHUB_WORKSPACE}/out/fingerprint/qcom_qseecom_mobile.ko"
+          modinfo "${GITHUB_WORKSPACE}/out/fingerprint/p9221_blueline.ko"
 
-      - name: Upload qcom_qseecom_mobile.ko
+      - name: Upload qcom_qseecom_mobile.ko, p9221_blueline.ko, and updated DTB
         uses: actions/upload-artifact@v4
         with:
           name: blueline-qseecom-mobile-${{ env.KERNEL_TAG }}
-          path: out/fingerprint/qcom_qseecom_mobile.ko
+          path: out/fingerprint/*
           retention-days: 7
