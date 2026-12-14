@@ -1,0 +1,2 @@
+# Tag Qualcomm SLPI FastRPC device with all SSC sensor types for iio-sensor-proxy + libssc
+SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp*", ENV{IIO_SENSOR_PROXY_TYPE}+="ssc-accel ssc-proximity ssc-light ssc-compass"

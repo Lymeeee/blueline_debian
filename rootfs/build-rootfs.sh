@@ -310,6 +310,7 @@ systemctl enable droid-juicer.service || true
 systemctl enable rmtfs.service || true
 systemctl enable pd-mapper.service || true
 systemctl enable tqftpserv.service || true
+systemctl enable hexagonrpcd.service || true
 systemctl enable iio-sensor-proxy.service || true
 systemctl enable upower.service || true
 systemctl enable blueline-sched-tune.service || true
