@@ -13,13 +13,14 @@ permissions:
 
 jobs:
   build-ssc-sensors:
-    name: Build libssc + iio-sensor-proxy (arm64)
+    name: Build libssc + iio-sensor-proxy (arm64 Debian Trixie)
     runs-on: ubuntu-24.04-arm
+    container: debian:trixie
     steps:
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt-get update
+          apt-get install -y --no-install-recommends \
             build-essential meson ninja-build pkg-config git ca-certificates \
             libglib2.0-dev libgudev-1.0-dev libqmi-glib-dev libqrtr-glib-dev \
             libprotobuf-c-dev protobuf-c-compiler libpolkit-gobject-1-dev \
@@ -32,7 +33,7 @@ jobs:
           cd libssc
           meson setup build --prefix=/usr --libdir=lib/aarch64-linux-gnu -Dgtk_doc=false
           ninja -C build
-          sudo ninja -C build install
+          ninja -C build install
           mkdir -p "${GITHUB_WORKSPACE}/out/stage"
           DESTDIR="${GITHUB_WORKSPACE}/out/stage" ninja -C build install
 
