@@ -30,14 +30,25 @@
 #define BLUELINE_GPIO_IRQ	121
 
 #define FPC_TA_NAME		"fpctzappfingerprint"
+#define KM_TA_NAME		"keymaster64"
 #define FPC_DB_PATH		"/var/lib/tz-qsee-fingerprintd/templates/user.db"
 #define FPC_DEFAULT_GID		1000U
 #define FPC_STD_BUF_SIZE	0x58U /* 88 bytes, matches stock fpc HAL */
+
+/* Keymaster4 + Gatekeeper TA command IDs (keymaster64 on SDM845) */
+#define KM_CMD_GET_HMAC_SHARING_PARAMS	0x20eU
+#define KM_CMD_COMPUTE_SHARING_HMAC	0x20fU
+#define KM_CMD_GK_ENROLL		0x1001U
+#define KM_CMD_GK_VERIFY		0x1002U
 
 /* FPC TA command groups and IDs (from Pixel 3 fingerprint@2.1-service.fpc) */
 #define FPC_GRP_DB		2U
 #define FPC_CMD_DB_LOAD		11U
 #define FPC_CMD_DB_STORE	12U
+
+#define FPC_GRP_KEYMASTER	3U
+#define FPC_CMD_GET_ENROL_CHALLENGE	2U
+#define FPC_CMD_AUTHORIZE_ENROL		3U
 
 #define FPC_GRP_SYS		9U
 #define FPC_CMD_GET_BUILD_INFO	2U
@@ -71,6 +82,10 @@
 
 struct fpc_state {
 	uint32_t app_id;
+	uint32_t km_app_id;
+	uint8_t gk_handle[128];
+	uint32_t gk_handle_len;
+	bool km_ready;
 	int chip_fd;
 	int rst_fd;
 	int irq_fd;
@@ -345,6 +360,173 @@ static bool blueline_probe(int qsee_fd)
 	return true;
 }
 
+/* ---- Keymaster4 + Gatekeeper HAT signing helpers ---- */
+
+static const char *const GK_LOCAL_PW = "blueline_pin";
+
+static int km_send_cmd(int qsee_fd, const void *req, uint32_t req_len,
+		       void *rsp, uint32_t rsp_len)
+{
+	struct qseecom_mobile_send_cmd sc;
+
+	memset(&sc, 0, sizeof(sc));
+	sc.app_id = s_fpc.km_app_id;
+	sc.req_len = req_len;
+	sc.req_ptr = (uint64_t)(uintptr_t)req;
+	sc.rsp_len = rsp_len;
+	sc.rsp_ptr = (uint64_t)(uintptr_t)rsp;
+
+	if (ioctl(qsee_fd, QSEECOM_MOBILE_IOC_SEND_CMD, &sc) < 0)
+		return -errno;
+	return 0;
+}
+
+static int blueline_km_init(int qsee_fd)
+{
+	struct qseecom_mobile_load_app load;
+	uint8_t req[256];
+	uint8_t rsp[4096];
+	int32_t st = -1;
+	uint32_t cmd;
+	uint32_t hoff = 0, hlen = 0;
+	uint32_t pw_len = (uint32_t)strlen(GK_LOCAL_PW);
+	int ret;
+
+	if (s_fpc.km_ready)
+		return 0;
+
+	if (s_fpc.km_app_id == 0) {
+		memset(&load, 0, sizeof(load));
+		snprintf(load.app_name, sizeof(load.app_name), "%s", KM_TA_NAME);
+		if (ioctl(qsee_fd, QSEECOM_MOBILE_IOC_LOAD_APP, &load) < 0) {
+			g_warning("blueline_fpc: failed to load %s TA: %s",
+				  KM_TA_NAME, strerror(errno));
+			return -errno;
+		}
+		s_fpc.km_app_id = load.app_id;
+		g_message("blueline_fpc: loaded %s TA (app_id=%u)",
+			  KM_TA_NAME, s_fpc.km_app_id);
+	}
+
+	/* 1. GET_HMAC_SHARING_PARAMS (0x20e) -> 64-byte params at rsp + 4 */
+	cmd = KM_CMD_GET_HMAC_SHARING_PARAMS;
+	memset(rsp, 0, 512);
+	ret = km_send_cmd(qsee_fd, &cmd, sizeof(cmd), rsp, 512);
+	memcpy(&st, rsp, 4);
+	if (ret < 0 || st != 0) {
+		g_warning("blueline_fpc: KM GET_HMAC_SHARING_PARAMS failed (ret=%d st=%d)", ret, st);
+		return -EIO;
+	}
+
+	/* 2. COMPUTE_SHARING_HMAC (0x20f): {cmd, offset=12, count=1} + params64 */
+	memset(req, 0, sizeof(req));
+	*(uint32_t *)(req + 0) = KM_CMD_COMPUTE_SHARING_HMAC;
+	*(uint32_t *)(req + 4) = 12U;
+	*(uint32_t *)(req + 8) = 1U;
+	memcpy(req + 12, rsp + 4, 64);
+	memset(rsp, 0, 512);
+	ret = km_send_cmd(qsee_fd, req, 76, rsp, 512);
+	memcpy(&st, rsp, 4);
+	if (ret < 0 || st != 0) {
+		g_warning("blueline_fpc: KM COMPUTE_SHARING_HMAC failed (ret=%d st=%d)", ret, st);
+		return -EIO;
+	}
+
+	/* 3. GK_ENROLL (0x1001) to obtain a valid Gatekeeper password handle */
+	memset(req, 0, sizeof(req));
+	*(uint32_t *)(req + 0) = KM_CMD_GK_ENROLL;
+	*(uint32_t *)(req + 4) = 0U; /* uid */
+	*(uint32_t *)(req + 24) = 32U; /* desired_pw_offset */
+	*(uint32_t *)(req + 28) = pw_len;
+	memcpy(req + 32, GK_LOCAL_PW, pw_len);
+	memset(rsp, 0, sizeof(rsp));
+	ret = km_send_cmd(qsee_fd, req, 32U + pw_len, rsp, sizeof(rsp));
+	memcpy(&st, rsp + 0, 4);
+	memcpy(&hoff, rsp + 4, 4);
+	memcpy(&hlen, rsp + 8, 4);
+	if (ret < 0 || st != 0 || hlen == 0 || hlen > sizeof(s_fpc.gk_handle) ||
+	    hoff + hlen > sizeof(rsp)) {
+		g_warning("blueline_fpc: GK_ENROLL failed (ret=%d st=%d hoff=%u hlen=%u)",
+			  ret, st, hoff, hlen);
+		return -EIO;
+	}
+
+	memcpy(s_fpc.gk_handle, rsp + hoff, hlen);
+	s_fpc.gk_handle_len = hlen;
+	s_fpc.km_ready = true;
+	g_message("blueline_fpc: Keymaster4 HMAC + Gatekeeper handle ready (len=%u)", hlen);
+	return 0;
+}
+
+static int blueline_authorize_enrol(int qsee_fd)
+{
+	uint8_t fbuf[128];
+	uint8_t req[256];
+	uint8_t rsp[4096];
+	int32_t ta_st = -1;
+	int32_t st = -1;
+	uint64_t challenge = 0;
+	uint32_t toff = 0, tlen = 0;
+	uint32_t pw_len = (uint32_t)strlen(GK_LOCAL_PW);
+	int ret;
+
+	if (!s_fpc.km_ready && blueline_km_init(qsee_fd) != 0)
+		return -EIO;
+
+	/* 1. Get enrolment challenge from fpctzappfingerprint (group=3, cmd=2) */
+	memset(fbuf, 0, sizeof(fbuf));
+	*(uint32_t *)(fbuf + 0) = FPC_GRP_KEYMASTER;
+	*(uint32_t *)(fbuf + 4) = FPC_CMD_GET_ENROL_CHALLENGE;
+	ret = fpc_send_buf(qsee_fd, fbuf, FPC_STD_BUF_SIZE, &ta_st);
+	if (ret < 0 || ta_st != 0) {
+		g_warning("blueline_fpc: GET_ENROL_CHALLENGE failed (ret=%d ta=%d)", ret, ta_st);
+		return -EIO;
+	}
+	/* Challenge is uint64 at offset 12 (or 16 if 8-byte aligned) */
+	memcpy(&challenge, fbuf + 12, sizeof(challenge));
+	if (challenge == 0)
+		memcpy(&challenge, fbuf + 16, sizeof(challenge));
+	g_message("blueline_fpc: GET_ENROL_CHALLENGE=0x%016" G_GINT64_MODIFIER "x", challenge);
+
+	/* 2. Ask keymaster64 Gatekeeper to sign a 69-byte hw_auth_token_t for this challenge */
+	memset(req, 0, sizeof(req));
+	*(uint32_t *)(req + 0) = KM_CMD_GK_VERIFY;
+	*(uint32_t *)(req + 4) = 0U; /* uid */
+	memcpy(req + 8, &challenge, sizeof(challenge));
+	*(uint32_t *)(req + 16) = 32U; /* handle_offset */
+	*(uint32_t *)(req + 20) = s_fpc.gk_handle_len;
+	*(uint32_t *)(req + 24) = 32U + s_fpc.gk_handle_len; /* pw_offset */
+	*(uint32_t *)(req + 28) = pw_len;
+	memcpy(req + 32, s_fpc.gk_handle, s_fpc.gk_handle_len);
+	memcpy(req + 32 + s_fpc.gk_handle_len, GK_LOCAL_PW, pw_len);
+
+	memset(rsp, 0, sizeof(rsp));
+	ret = km_send_cmd(qsee_fd, req, 32U + s_fpc.gk_handle_len + pw_len, rsp, sizeof(rsp));
+	memcpy(&st, rsp + 0, 4);
+	memcpy(&toff, rsp + 4, 4);
+	memcpy(&tlen, rsp + 8, 4);
+	if (ret < 0 || st != 0 || tlen < 69U || toff + tlen > sizeof(rsp)) {
+		g_warning("blueline_fpc: GK_VERIFY failed (ret=%d st=%d toff=%u tlen=%u)",
+			  ret, st, toff, tlen);
+		return -EIO;
+	}
+
+	/* 3. Authorize enrolment in fpctzappfingerprint (group=3, cmd=3, size=69, hat[69]) */
+	memset(fbuf, 0, sizeof(fbuf));
+	*(uint32_t *)(fbuf + 0) = FPC_GRP_KEYMASTER;
+	*(uint32_t *)(fbuf + 4) = FPC_CMD_AUTHORIZE_ENROL;
+	*(uint32_t *)(fbuf + 12) = 69U;
+	memcpy(fbuf + 16, rsp + toff, 69U);
+	ret = fpc_send_buf(qsee_fd, fbuf, sizeof(fbuf), &ta_st);
+	if (ret < 0 || ta_st != 0) {
+		g_warning("blueline_fpc: AUTHORIZE_ENROL failed (ret=%d ta=%d)", ret, ta_st);
+		return -EIO;
+	}
+
+	g_message("blueline_fpc: AUTHORIZE_ENROL succeeded with TrustZone-signed 69-byte HAT");
+	return 0;
+}
+
 static int blueline_init(int qsee_fd)
 {
 	int32_t ta_st = 0;
@@ -379,7 +561,11 @@ static int blueline_init(int qsee_fd)
 	} else {
 		g_message("blueline_fpc: loaded template DB from %s", FPC_DB_PATH);
 	}
+
 	fpc_cmd88(qsee_fd, FPC_GRP_BIO, FPC_CMD_SET_GID, FPC_DEFAULT_GID, NULL, &ta_st);
+
+	/* Initialize Keymaster4 + Gatekeeper for enrolment HAT signing */
+	blueline_km_init(qsee_fd);
 
 	g_message("blueline_fpc: initialized FPC1270 successfully");
 	return 0;
@@ -387,6 +573,11 @@ static int blueline_init(int qsee_fd)
 
 static void blueline_deinit(int qsee_fd)
 {
+	if (s_fpc.km_app_id) {
+		ioctl(qsee_fd, QSEECOM_MOBILE_IOC_UNLOAD_APP, &s_fpc.km_app_id);
+		s_fpc.km_app_id = 0;
+		s_fpc.km_ready = false;
+	}
 	if (s_fpc.app_id) {
 		fpc_cmd88(qsee_fd, FPC_GRP_SENSOR, FPC_CMD_DEEP_SLEEP, 0, NULL, NULL);
 		ioctl(qsee_fd, QSEECOM_MOBILE_IOC_UNLOAD_APP, &s_fpc.app_id);
@@ -406,6 +597,8 @@ static int blueline_enroll_start(int qsee_fd, const char *user, const char *fing
 	s_fpc.wait_finger_lift = false;
 
 	fpc_cmd88(qsee_fd, FPC_GRP_BIO, FPC_CMD_SET_GID, FPC_DEFAULT_GID, NULL, &ta_st);
+	if (blueline_authorize_enrol(qsee_fd) != 0)
+		g_warning("blueline_fpc: proceeding without HAT authorization");
 	ret = fpc_cmd88(qsee_fd, FPC_GRP_BIO, FPC_CMD_BEGIN_ENROL, 0, NULL, &ta_st);
 	if (ret < 0 || ta_st != 0) {
 		g_warning("blueline_fpc: BEGIN_ENROL failed (ret=%d ta=%d)", ret, ta_st);

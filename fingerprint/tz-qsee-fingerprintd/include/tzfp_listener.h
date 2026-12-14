@@ -18,9 +18,11 @@
 
 #define TZFP_LISTENER_GPFS_ID	28672
 #define TZFP_LISTENER_FS_ID	10
+#define TZFP_LISTENER_RPMB_ID	0x2000
 
 #define TZFP_GPFS_SB_SIZE	(384 * 1024)	/* 384 KiB */
 #define TZFP_FS_SB_SIZE		(20 * 1024)	/* 20 KiB */
+#define TZFP_RPMB_SB_SIZE	(32 * 1024)	/* 32 KiB */
 
 int tzfp_listener_start(int qsee_fd, const char *storage_root);
 void tzfp_listener_stop(int qsee_fd);

@@ -1,0 +1,13 @@
+[Unit]
+Description=Pixel 3 CS40L20 Linear Motor PipeWire Bridge (nospeaker)
+After=pipewire.service wireplumber.service
+Wants=pipewire.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/blueline-nospeaker
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

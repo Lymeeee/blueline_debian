@@ -18,7 +18,8 @@ SYS_LED = "/sys/class/leds/vibrator/brightness"
 SAMPLE_RATE = 16000
 FRAME_MS = 25
 FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000
-SILENCE_RMS = 350.0  # int16 RMS gate
+SILENCE_RMS = 250.0  # int16 RMS gate
+WAVE_INDEX = "0"     # CS40L2X_INDEX_VIBE continuous mode
 
 running = True
 
@@ -33,6 +34,13 @@ def write_sysfs(path: str, val: str):
     except OSError:
         pass
 
+def read_sysfs(path: str, default: str = "") -> str:
+    try:
+        with open(path, "r") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
 def hz_to_f0_q14(hz: float) -> int:
     # CS40L20 f0_stored is in Q14 (Hz * 16384), clamped to safe LRA range 120..210 Hz
     hz = max(120.0, min(210.0, hz))
@@ -46,12 +54,17 @@ def main():
         print(f"CS40L20 sysfs not found at {SYS_CS40}", file=sys.stderr)
         sys.exit(1)
 
-    # Select continuous vibe waveform (index 0)
-    write_sysfs(f"{SYS_CS40}/cp_trigger_index", "0")
-    write_sysfs(f"{SYS_CS40}/cp_trigger_duration", "50")
+    orig_f0 = read_sysfs(f"{SYS_CS40}/f0_stored", "2514000")
+
+    # Select verified active waveform and full CP trigger gain
+    write_sysfs(f"{SYS_CS40}/cp_trigger_index", WAVE_INDEX)
+    write_sysfs(f"{SYS_CS40}/cp_dig_scale", "0")
+    write_sysfs(f"{SYS_CS40}/dig_scale", "0")
 
     cmd = [
-        "pw-record",
+        "pw-cat",
+        "--record",
+        "--raw",
         "--target=blueline_nospeaker",
         "--rate", str(SAMPLE_RATE),
         "--channels", "1",
@@ -86,24 +99,23 @@ def main():
                     vibrating = False
                 continue
 
-            # Map RMS (350..16000) to CS40L20 dig_scale (0=max volume, 100=quiet)
-            norm = min(1.0, (rms - SILENCE_RMS) / 14000.0)
-            attenuation = int((1.0 - norm) * 60)
-            est_hz = (zc * SAMPLE_RATE) / (2.0 * len(samples))
-            # Fold musical pitch into the LRA's audible/tactile resonant band (125..205 Hz)
-            while est_hz > 205.0:
-                est_hz *= 0.5
-            while 0.0 < est_hz < 125.0:
-                est_hz *= 2.0
+            # Map RMS (250..12000) to CS40L20 AMP_VOL_PCM dig_scale (0=0dB max, 200=-25dB quiet)
+            # Note: never mutate f0_stored while playing, as doing so can stall the CS40L20 Halo DSP.
+            norm = min(1.0, (rms - SILENCE_RMS) / 10000.0)
+            attenuation = int((1.0 - norm) * 200)
 
             write_sysfs(f"{SYS_CS40}/dig_scale", str(attenuation))
-            if est_hz >= 120.0:
-                write_sysfs(f"{SYS_CS40}/f0_stored", str(hz_to_f0_q14(est_hz)))
-            write_sysfs(SYS_LED, "255")
-            vibrating = True
+            if not vibrating:
+                write_sysfs(f"{SYS_CS40}/cp_trigger_index", WAVE_INDEX)
+                write_sysfs(SYS_LED, "1")
+                vibrating = True
     finally:
         if vibrating:
             write_sysfs(SYS_LED, "0")
+        write_sysfs(f"{SYS_CS40}/cp_dig_scale", "0")
+        write_sysfs(f"{SYS_CS40}/dig_scale", "0")
+        if orig_f0:
+            write_sysfs(f"{SYS_CS40}/f0_stored", orig_f0)
         proc.terminate()
 
 if __name__ == "__main__":

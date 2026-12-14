@@ -18,10 +18,13 @@
  * Copyright (C) 2026 Nitescu Ion Laurentiu <contact@nyl.ro>
  */
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libgen.h>
+#include <linux/bsg.h>
 #include <pthread.h>
+#include <scsi/sg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +39,9 @@
 
 static pthread_t s_gpfs_thread;
 static pthread_t s_fs_thread;
+static pthread_t s_rpmb_thread;
+static bool s_rpmb_active = false;
+static int s_rpmb_bsg_fd = -1;
 static volatile bool s_running = false;
 static char s_storage_root[512];
 
@@ -335,6 +341,238 @@ static void *listener_gpfs_thread(void *arg)
 	return NULL;
 }
 
+/* ---- UFS RPMB Listener (0x2000) via SCSI BSG SG_IO v4 ---- */
+
+#define RPMB_FRAME_SIZE		512U
+#define RPMB_MAX_READ_FRAMES	32U
+
+static int rpmb_open_bsg(void)
+{
+	int fd;
+	DIR *dir;
+	struct dirent *ent;
+	char path[128];
+
+	fd = open("/dev/bsg/0:0:0:49476", O_RDWR);
+	if (fd >= 0)
+		return fd;
+
+	dir = opendir("/dev/bsg");
+	if (!dir)
+		return -1;
+	while ((ent = readdir(dir)) != NULL) {
+		if (strstr(ent->d_name, ":49476")) {
+			snprintf(path, sizeof(path), "/dev/bsg/%s", ent->d_name);
+			fd = open(path, O_RDWR);
+			if (fd >= 0)
+				break;
+		}
+	}
+	closedir(dir);
+	return fd;
+}
+
+static int rpmb_bsg_sec_out(int bsg_fd, const uint8_t *data, uint32_t len)
+{
+	uint8_t cdb[12] = {
+		0xB5, 0xEC, 0x00, 0x01, 0x00, 0x00,
+		(uint8_t)((len >> 24) & 0xFF),
+		(uint8_t)((len >> 16) & 0xFF),
+		(uint8_t)((len >> 8) & 0xFF),
+		(uint8_t)(len & 0xFF),
+		0x00, 0x00
+	};
+	uint8_t sense[96] = {0};
+	struct sg_io_v4 hdr;
+
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.guard = 'Q';
+	hdr.request_len = sizeof(cdb);
+	hdr.request = (uintptr_t)cdb;
+	hdr.max_response_len = sizeof(sense);
+	hdr.response = (uintptr_t)sense;
+	hdr.dout_xfer_len = len;
+	hdr.dout_xferp = (uintptr_t)data;
+	hdr.timeout = 10000;
+
+	if (ioctl(bsg_fd, SG_IO, &hdr) < 0)
+		return -1;
+	return (hdr.device_status | hdr.driver_status | hdr.transport_status) ? -1 : 0;
+}
+
+static int rpmb_bsg_sec_in(int bsg_fd, uint8_t *data, uint32_t len)
+{
+	uint8_t cdb[12] = {
+		0xA2, 0xEC, 0x00, 0x01, 0x00, 0x00,
+		(uint8_t)((len >> 24) & 0xFF),
+		(uint8_t)((len >> 16) & 0xFF),
+		(uint8_t)((len >> 8) & 0xFF),
+		(uint8_t)(len & 0xFF),
+		0x00, 0x00
+	};
+	uint8_t sense[96] = {0};
+	struct sg_io_v4 hdr;
+
+	memset(&hdr, 0, sizeof(hdr));
+	hdr.guard = 'Q';
+	hdr.request_len = sizeof(cdb);
+	hdr.request = (uintptr_t)cdb;
+	hdr.max_response_len = sizeof(sense);
+	hdr.response = (uintptr_t)sense;
+	hdr.din_xfer_len = len;
+	hdr.din_xferp = (uintptr_t)data;
+	hdr.timeout = 10000;
+
+	if (ioctl(bsg_fd, SG_IO, &hdr) < 0)
+		return -1;
+	return (hdr.device_status | hdr.driver_status | hdr.transport_status) ? -1 : 0;
+}
+
+static void *listener_rpmb_thread(void *arg)
+{
+	int fd = (int)(intptr_t)arg;
+	uint8_t *buf = malloc(TZFP_RPMB_SB_SIZE);
+	uint8_t *req_copy = malloc(TZFP_RPMB_SB_SIZE);
+	struct qseecom_mobile_listener_req req;
+	struct qseecom_mobile_listener_resp resp;
+	int ret;
+
+	if (!buf || !req_copy) {
+		free(buf);
+		free(req_copy);
+		return NULL;
+	}
+
+	while (s_running) {
+		uint32_t cmd, w1, w2, off, w5;
+
+		memset(buf, 0, TZFP_RPMB_SB_SIZE);
+		req.listener_id = TZFP_LISTENER_RPMB_ID;
+		req.buf_ptr = (uint64_t)(uintptr_t)buf;
+		req.buf_len = TZFP_RPMB_SB_SIZE;
+
+		ret = ioctl(fd, QSEECOM_MOBILE_IOC_WAIT_LISTENER, &req);
+		if (ret < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+
+		cmd = *(uint32_t *)(buf + 0);
+		w1  = *(uint32_t *)(buf + 4);
+		w2  = *(uint32_t *)(buf + 8);
+		off = *(uint32_t *)(buf + 12);
+		w5  = *(uint32_t *)(buf + 20);
+
+		resp.listener_id = TZFP_LISTENER_RPMB_ID;
+		resp.buf_ptr = (uint64_t)(uintptr_t)buf;
+		resp.status = 0;
+
+		if (cmd == 0x101U) {
+			/* RPMB_INIT: UFS (1), 16MiB (128 * 128KiB), max 32 frames */
+			*(uint32_t *)(buf + 0) = cmd;
+			*(uint32_t *)(buf + 4) = 0;
+			*(uint32_t *)(buf + 8) = 1;
+			*(uint32_t *)(buf + 12) = 128;
+			*(uint32_t *)(buf + 16) = RPMB_MAX_READ_FRAMES;
+			*(uint32_t *)(buf + 20) = 0;
+			resp.buf_len = 24;
+		} else if (cmd == 0x102U) {
+			/* RPMB_READ: multi-chunk UFS read; copy req frames out first (overlap!) */
+			uint32_t total_frames = w1;
+			uint32_t req_bytes = w2;
+			uint32_t out_bytes = total_frames * RPMB_FRAME_SIZE;
+			uint32_t rem = total_frames;
+			uint32_t idx = 0;
+			uint32_t out_pos = 0;
+			int32_t status = 0;
+
+			if (off + req_bytes > TZFP_RPMB_SB_SIZE || 20U + out_bytes > TZFP_RPMB_SB_SIZE) {
+				status = -1;
+				out_bytes = 0;
+			} else {
+				memcpy(req_copy, buf + off, req_bytes);
+				while (rem > 0) {
+					uint32_t chunk = (rem > RPMB_MAX_READ_FRAMES) ? RPMB_MAX_READ_FRAMES : rem;
+					if ((idx + 1U) * RPMB_FRAME_SIZE > req_bytes ||
+					    rpmb_bsg_sec_out(s_rpmb_bsg_fd, req_copy + idx * RPMB_FRAME_SIZE, RPMB_FRAME_SIZE) != 0 ||
+					    rpmb_bsg_sec_in(s_rpmb_bsg_fd, buf + 20U + out_pos, chunk * RPMB_FRAME_SIZE) != 0) {
+						status = -1;
+						break;
+					}
+					out_pos += chunk * RPMB_FRAME_SIZE;
+					rem -= chunk;
+					idx++;
+				}
+				if (status != 0)
+					out_bytes = 0;
+			}
+
+			*(uint32_t *)(buf + 0) = cmd;
+			*(int32_t *)(buf + 4)  = status;
+			*(uint32_t *)(buf + 8) = out_bytes;
+			*(uint32_t *)(buf + 12) = 20U;
+			*(uint32_t *)(buf + 16) = 0;
+			resp.buf_len = 20U + out_bytes;
+		} else if (cmd == 0x103U) {
+			/* RPMB_WRITE: multi-chunk UFS reliable write + result read */
+			uint32_t total_frames = w1;
+			uint32_t rel_cnt = (w5 > 0) ? w5 : 1U;
+			uint32_t req_bytes = total_frames * RPMB_FRAME_SIZE;
+			uint8_t res_req[RPMB_FRAME_SIZE];
+			uint8_t last_rsp[RPMB_FRAME_SIZE];
+			uint32_t pos = 0;
+			int32_t status = 0;
+
+			memset(res_req, 0, sizeof(res_req));
+			res_req[510] = 0x00;
+			res_req[511] = 0x05;
+			memset(last_rsp, 0, sizeof(last_rsp));
+
+			if (off + req_bytes > TZFP_RPMB_SB_SIZE) {
+				status = -1;
+			} else {
+				memcpy(req_copy, buf + off, req_bytes);
+				while (pos < total_frames) {
+					uint32_t chunk = (total_frames - pos > rel_cnt) ? rel_cnt : (total_frames - pos);
+					if (rpmb_bsg_sec_out(s_rpmb_bsg_fd, req_copy + pos * RPMB_FRAME_SIZE, chunk * RPMB_FRAME_SIZE) != 0 ||
+					    rpmb_bsg_sec_out(s_rpmb_bsg_fd, res_req, RPMB_FRAME_SIZE) != 0 ||
+					    rpmb_bsg_sec_in(s_rpmb_bsg_fd, last_rsp, RPMB_FRAME_SIZE) != 0) {
+						status = -1;
+						break;
+					}
+					pos += chunk;
+				}
+			}
+
+			*(uint32_t *)(buf + 0) = cmd;
+			*(int32_t *)(buf + 4)  = status;
+			*(uint32_t *)(buf + 8) = (status == 0) ? RPMB_FRAME_SIZE : 0U;
+			*(uint32_t *)(buf + 12) = 20U;
+			*(uint32_t *)(buf + 16) = 0;
+			if (status == 0) {
+				memcpy(buf + 20U, last_rsp, RPMB_FRAME_SIZE);
+				resp.buf_len = 20U + RPMB_FRAME_SIZE;
+			} else {
+				resp.buf_len = 20U;
+			}
+		} else {
+			*(uint32_t *)(buf + 0) = cmd;
+			*(int32_t *)(buf + 4)  = 0;
+			*(uint32_t *)(buf + 8) = 0;
+			*(uint32_t *)(buf + 12) = 20U;
+			*(uint32_t *)(buf + 16) = 0;
+			resp.buf_len = 20U;
+		}
+
+		ioctl(fd, QSEECOM_MOBILE_IOC_RESPOND_LISTENER, &resp);
+	}
+
+	free(req_copy);
+	free(buf);
+	return NULL;
+}
+
 /**
  * tzfp_listener_start() - Register QSEE listeners and spawn worker threads
  * @qsee_fd:      Open file descriptor to /dev/qseecom_mobile.
@@ -361,9 +599,25 @@ int tzfp_listener_start(int qsee_fd, const char *storage_root)
 	if (ioctl(qsee_fd, QSEECOM_MOBILE_IOC_REGISTER_LISTENER, &reg) < 0)
 		perror("register listener 28672");
 
+	/* 3. Register Listener 0x2000 (UFS RPMB) if BSG WLUN is present */
+	s_rpmb_bsg_fd = rpmb_open_bsg();
+	if (s_rpmb_bsg_fd >= 0) {
+		reg.listener_id = TZFP_LISTENER_RPMB_ID;
+		reg.sb_size = TZFP_RPMB_SB_SIZE;
+		if (ioctl(qsee_fd, QSEECOM_MOBILE_IOC_REGISTER_LISTENER, &reg) == 0) {
+			s_rpmb_active = true;
+		} else {
+			perror("register listener 0x2000");
+			close(s_rpmb_bsg_fd);
+			s_rpmb_bsg_fd = -1;
+		}
+	}
+
 	s_running = true;
 	pthread_create(&s_fs_thread, NULL, listener_fs_thread, (void *)(intptr_t)qsee_fd);
 	pthread_create(&s_gpfs_thread, NULL, listener_gpfs_thread, (void *)(intptr_t)qsee_fd);
+	if (s_rpmb_active)
+		pthread_create(&s_rpmb_thread, NULL, listener_rpmb_thread, (void *)(intptr_t)qsee_fd);
 
 	return 0;
 }
@@ -384,6 +638,19 @@ void tzfp_listener_stop(int qsee_fd)
 	id = TZFP_LISTENER_GPFS_ID;
 	ioctl(qsee_fd, QSEECOM_MOBILE_IOC_UNREGISTER_LISTENER, &id);
 
+	if (s_rpmb_active) {
+		id = TZFP_LISTENER_RPMB_ID;
+		ioctl(qsee_fd, QSEECOM_MOBILE_IOC_UNREGISTER_LISTENER, &id);
+	}
+
 	pthread_join(s_fs_thread, NULL);
 	pthread_join(s_gpfs_thread, NULL);
+	if (s_rpmb_active) {
+		pthread_join(s_rpmb_thread, NULL);
+		s_rpmb_active = false;
+	}
+	if (s_rpmb_bsg_fd >= 0) {
+		close(s_rpmb_bsg_fd);
+		s_rpmb_bsg_fd = -1;
+	}
 }
