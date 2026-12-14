@@ -36,6 +36,7 @@
 #define FPC_STD_BUF_SIZE	0x58U /* 88 bytes, matches stock fpc HAL */
 
 /* Keymaster4 + Gatekeeper TA command IDs (keymaster64 on SDM845) */
+#define KM_CMD_GET_AUTH_TOKEN_KEY	0x205U
 #define KM_CMD_GET_HMAC_SHARING_PARAMS	0x20eU
 #define KM_CMD_COMPUTE_SHARING_HMAC	0x20fU
 #define KM_CMD_GK_ENROLL		0x1001U
@@ -49,6 +50,7 @@
 #define FPC_GRP_KEYMASTER	3U
 #define FPC_CMD_GET_ENROL_CHALLENGE	2U
 #define FPC_CMD_AUTHORIZE_ENROL		3U
+#define FPC_CMD_SET_AUTH_TOKEN_KEY	5U
 
 #define FPC_GRP_SYS		9U
 #define FPC_CMD_GET_BUILD_INFO	2U
@@ -430,6 +432,36 @@ static int blueline_km_init(int qsee_fd)
 	if (ret < 0 || st != 0) {
 		g_warning("blueline_fpc: KM COMPUTE_SHARING_HMAC failed (ret=%d st=%d)", ret, st);
 		return -EIO;
+	}
+
+	/* 2b. KEYMASTER_GET_AUTH_TOKEN_KEY (0x205, HW_AUTH_FINGERPRINT=2) -> FPC (3, 5) */
+	memset(req, 0, 64);
+	*(uint32_t *)(req + 0) = KM_CMD_GET_AUTH_TOKEN_KEY;
+	*(uint32_t *)(req + 4) = 2U; /* HW_AUTH_FINGERPRINT */
+	memset(rsp, 0, 960);
+	ret = km_send_cmd(qsee_fd, req, 64, rsp, 960);
+	memcpy(&st, rsp + 0, 4);
+	{
+		uint32_t koff = 0, klen = 0;
+		memcpy(&koff, rsp + 4, 4);
+		memcpy(&klen, rsp + 8, 4);
+		if (ret == 0 && st == 0 && klen > 0 && koff + klen <= 960U) {
+			uint8_t *kbuf = calloc(1, 16U + klen);
+			if (kbuf) {
+				int32_t fta = -1;
+				*(uint32_t *)(kbuf + 0) = FPC_GRP_KEYMASTER;
+				*(uint32_t *)(kbuf + 4) = FPC_CMD_SET_AUTH_TOKEN_KEY;
+				*(uint32_t *)(kbuf + 12) = klen;
+				memcpy(kbuf + 16, rsp + koff, klen);
+				ret = fpc_send_buf(qsee_fd, kbuf, 16U + klen, &fta);
+				g_message("blueline_fpc: SET_AUTH_TOKEN_KEY (len=%u) ret=%d ta=%d",
+					  klen, ret, fta);
+				free(kbuf);
+			}
+		} else {
+			g_warning("blueline_fpc: KM_GET_AUTH_TOKEN_KEY failed (ret=%d st=%d koff=%u klen=%u)",
+				  ret, st, koff, klen);
+		}
 	}
 
 	/* 3. GK_ENROLL (0x1001) to obtain a valid Gatekeeper password handle */
