@@ -8,7 +8,7 @@
  
  / {
  	model = "Google Pixel 3";
-@@ -91,3 +92,99 @@
+@@ -91,3 +92,106 @@
  &wifi {
  	qcom,calibration-variant = "Google_blueline";
  };
@@ -59,6 +59,7 @@
 +};
 +
 +&wcd9340 {
++	clocks = <&rpmhcc RPMH_LN_BB_CLK3>;
 +	reset-gpios = <&tlmm 64 GPIO_ACTIVE_HIGH>;
 +	vdd-buck-supply = <&vreg_s4a_1p8>;
 +	vdd-buck-sido-supply = <&vreg_s4a_1p8>;
@@ -107,4 +108,10 @@
 +
 +&framebuffer0 {
 +	status = "disabled";
++};
++
++&cci_i2c0 {
++	camera@1a {
++		/delete-property/ lens-focus;
++	};
 +};
