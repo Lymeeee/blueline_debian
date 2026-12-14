@@ -25,7 +25,7 @@ diff --git a/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts b/arch/arm64/bo
 index 111111111111..222222222222 100644
 --- a/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
 +++ b/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
-@@ -192,5 +192,29 @@
+@@ -192,5 +192,27 @@
  &cci_i2c0 {
  	camera@1a {
  		/delete-property/ lens-focus;
@@ -57,7 +57,7 @@ diff --git a/drivers/soc/qcom/Makefile b/drivers/soc/qcom/Makefile
 index 111111111111..222222222222 100644
 --- a/drivers/soc/qcom/Makefile
 +++ b/drivers/soc/qcom/Makefile
-@@ -28,7 +28,7 @@ obj-$(CONFIG_QCOM_SMEM) +=	qcom_smem.o
+@@ -28,6 +28,6 @@ obj-$(CONFIG_QCOM_SMEM) +=	qcom_smem.o
  obj-$(CONFIG_QCOM_SMEM_STATE) += smem_state.o
  CFLAGS_smp2p.o := -I$(src)
 -obj-$(CONFIG_QCOM_SMP2P)	+= smp2p.o
