@@ -8,7 +8,7 @@
  
  / {
  	model = "Google Pixel 3";
-@@ -91,3 +92,83 @@
+@@ -91,3 +92,84 @@
  &wifi {
  	qcom,calibration-variant = "Google_blueline";
  };
