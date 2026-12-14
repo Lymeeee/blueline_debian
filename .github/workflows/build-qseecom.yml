@@ -6,6 +6,7 @@ on:
       - feat/fingerprint-qseecom
     paths:
       - 'fingerprint/**'
+      - 'kernel/**'
       - '.github/workflows/build-qseecom.yml'
   workflow_dispatch:
     inputs:
@@ -13,6 +14,11 @@ on:
         description: 'sdm845-mainline/linux git tag'
         required: true
         default: 'sdm845-7.3.7-r0'
+        type: string
+      full_kernel:
+        description: 'Build full kernel Image.gz + deb (needed when lockdown/config changes)'
+        required: false
+        default: 'true'
         type: string
 
 permissions:
@@ -22,6 +28,36 @@ env:
   KERNEL_TAG: ${{ inputs.kernel_tag || 'sdm845-7.3.7-r0' }}
 
 jobs:
+  build-kernel-qseecom:
+    name: Build Full Kernel + qcom_qseecom_mobile (${{ inputs.kernel_tag || 'sdm845-7.3.7-r0' }})
+    if: ${{ inputs.full_kernel != 'false' }}
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld llvm patch \
+            bc bison flex libssl-dev libelf-dev libdw-dev pahole \
+            cpio xz-utils zstd dpkg-dev debhelper rsync kmod curl ca-certificates
+
+      - name: Build kernel Image.gz, blueline DTB, and .deb (with qcom_qseecom_mobile.ko)
+        env:
+          KERNEL_TAG: ${{ env.KERNEL_TAG }}
+        run: |
+          chmod +x kernel/build-kernel.sh
+          ./kernel/build-kernel.sh
+
+      - name: Upload kernel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: blueline-kernel-qseecom-${{ env.KERNEL_TAG }}
+          path: out/kernel/*
+          retention-days: 7
+
   build-qseecom-module:
     name: Build qcom_qseecom_mobile.ko (${{ inputs.kernel_tag || 'sdm845-7.3.7-r0' }})
     runs-on: ubuntu-24.04-arm

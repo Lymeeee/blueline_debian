@@ -58,6 +58,10 @@ grep -E 'CONFIG_DEBUG_INFO' .config || true
 
 echo "==> Building Image.gz, modules, and blueline DTB in parallel..."
 make -j"$(nproc)" Image.gz modules qcom/sdm845-google-blueline.dtb
+if [ -d "${ROOT_DIR}/fingerprint/qcom-qseecom-mobile" ]; then
+  echo "==> Building qcom_qseecom_mobile.ko against kernel tree..."
+  make -j"$(nproc)" M="${ROOT_DIR}/fingerprint/qcom-qseecom-mobile" modules
+fi
 
 KREL="$(cat include/config/kernel.release)"
 PKG_NAME="linux-image-${KREL}"
@@ -75,6 +79,11 @@ install -Dm644 arch/arm64/boot/dts/qcom/sdm845-google-blueline.dtb \
 make -j"$(nproc)" modules_install \
   INSTALL_MOD_PATH="${PKG_DIR}/usr" \
   INSTALL_MOD_STRIP=1
+if [ -d "${ROOT_DIR}/fingerprint/qcom-qseecom-mobile" ]; then
+  make M="${ROOT_DIR}/fingerprint/qcom-qseecom-mobile" \
+    INSTALL_MOD_PATH="${PKG_DIR}/usr" \
+    INSTALL_MOD_STRIP=1 modules_install
+fi
 
 # Remove dangling build/source symlinks pointing to CI build tree
 rm -f "${PKG_DIR}/usr/lib/modules/${KREL}/build" "${PKG_DIR}/usr/lib/modules/${KREL}/source"
