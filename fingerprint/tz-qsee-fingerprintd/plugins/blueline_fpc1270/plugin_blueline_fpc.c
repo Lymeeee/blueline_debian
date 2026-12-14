@@ -298,7 +298,6 @@ static int fpc_wait_for_touch(int qsee_fd, int timeout_ms)
 	}
 
 	if (!s_fpc.armed_for_touch) {
-		gpio_drain_irq();
 		ret = fpc_cmd88(qsee_fd, FPC_GRP_SENSOR, FPC_CMD_WAIT_FINGER_DOWN_SETUP,
 				0, NULL, &ta_st);
 		if (ret < 0 || ta_st != 0) {
@@ -306,6 +305,9 @@ static int fpc_wait_for_touch(int qsee_fd, int timeout_ms)
 				  ret, ta_st);
 			return -EIO;
 		}
+		/* Drain any stale edge generated while arming WAIT_FINGER_DOWN_SETUP */
+		usleep(20000);
+		gpio_drain_irq();
 		s_fpc.armed_for_touch = true;
 	}
 
