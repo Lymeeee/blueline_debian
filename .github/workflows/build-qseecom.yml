@@ -1,0 +1,76 @@
+name: Build QSEECom Mobile Module (Pixel 3)
+
+on:
+  push:
+    branches:
+      - feat/fingerprint-qseecom
+    paths:
+      - 'fingerprint/**'
+      - '.github/workflows/build-qseecom.yml'
+  workflow_dispatch:
+    inputs:
+      kernel_tag:
+        description: 'sdm845-mainline/linux git tag'
+        required: true
+        default: 'sdm845-7.3.7-r0'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  KERNEL_TAG: ${{ inputs.kernel_tag || 'sdm845-7.3.7-r0' }}
+
+jobs:
+  build-qseecom-module:
+    name: Build qcom_qseecom_mobile.ko (${{ inputs.kernel_tag || 'sdm845-7.3.7-r0' }})
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld llvm patch \
+            bc bison flex libssl-dev libelf-dev kmod curl ca-certificates
+
+      - name: Prepare kernel headers and build qcom_qseecom_mobile.ko
+        run: |
+          set -euo pipefail
+          mkdir -p work/kbuild out/fingerprint
+          TARBALL="work/kbuild/linux-${KERNEL_TAG}.tar.gz"
+          curl -fL --retry 3 "https://gitlab.com/sdm845-mainline/linux/-/archive/${KERNEL_TAG}/linux-${KERNEL_TAG}.tar.gz" -o "${TARBALL}"
+          tar -xzf "${TARBALL}" -C work/kbuild
+          KSRC="${PWD}/work/kbuild/linux-${KERNEL_TAG}"
+
+          cd "${KSRC}"
+          cp "${GITHUB_WORKSPACE}/kernel/config-sdm845.aarch64" .config
+          ./scripts/kconfig/merge_config.sh -m .config "${GITHUB_WORKSPACE}/kernel/debian-blueline.fragment"
+
+          export ARCH=arm64
+          export LLVM=1
+          make olddefconfig
+          ./scripts/config --set-str LOCALVERSION "-blueline"
+          ./scripts/config --disable LOCALVERSION_AUTO
+          ./scripts/config --enable DEBUG_INFO_NONE
+          ./scripts/config --disable DEBUG_INFO
+          ./scripts/config --disable DEBUG_INFO_DWARF5
+          ./scripts/config --disable DEBUG_INFO_BTF
+          ./scripts/config --disable DEBUG_INFO_BTF_MODULES
+          ./scripts/config --disable MODULE_SIG_ALL
+          make olddefconfig
+
+          make -j"$(nproc)" modules_prepare
+          make -j"$(nproc)" M="${GITHUB_WORKSPACE}/fingerprint/qcom-qseecom-mobile" modules
+
+          cp -v "${GITHUB_WORKSPACE}/fingerprint/qcom-qseecom-mobile/qcom_qseecom_mobile.ko" "${GITHUB_WORKSPACE}/out/fingerprint/"
+          modinfo "${GITHUB_WORKSPACE}/out/fingerprint/qcom_qseecom_mobile.ko"
+
+      - name: Upload qcom_qseecom_mobile.ko
+        uses: actions/upload-artifact@v4
+        with:
+          name: blueline-qseecom-mobile-${{ env.KERNEL_TAG }}
+          path: out/fingerprint/qcom_qseecom_mobile.ko
+          retention-days: 7
