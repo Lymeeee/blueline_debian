@@ -40,6 +40,7 @@ BASE_PKGS=(
   usbutils
   bluez
   iio-sensor-proxy
+  libprotobuf-c1
   hexagonrpcd
   upower
   geoclue-2.0
@@ -265,6 +266,11 @@ mount --bind /sys "${ROOTFS_DIR}/sys"
 mount --bind /dev "${ROOTFS_DIR}/dev"
 mount --bind /dev/pts "${ROOTFS_DIR}/dev/pts"
 
+# systemd-resolved creates a dangling /etc/resolv.conf symlink inside chroot;
+# temporarily use host resolv.conf so curl/apt inside chroot can resolve DNS.
+rm -f "${ROOTFS_DIR}/etc/resolv.conf"
+cp -L /etc/resolv.conf "${ROOTFS_DIR}/etc/resolv.conf"
+
 chroot "${ROOTFS_DIR}" /usr/bin/env DEBIAN_FRONTEND=noninteractive bash -euxo pipefail <<EOF
 echo "en_US.UTF-8 UTF-8" > /etc/locale.gen
 locale-gen
@@ -332,6 +338,9 @@ EOF
 
 cleanup_mounts
 trap - EXIT
+
+# Restore systemd-resolved stub symlink for runtime
+ln -sf ../run/systemd/resolve/stub-resolv.conf "${ROOTFS_DIR}/etc/resolv.conf"
 
 INITRD_FILE="$(find "${ROOTFS_DIR}/boot" -maxdepth 1 -type f -name 'initrd.img-*' | sort -V | tail -n1)"
 if [ -z "${INITRD_FILE}" ]; then
