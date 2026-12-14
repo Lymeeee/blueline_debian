@@ -8,7 +8,7 @@
  
  / {
  	model = "Google Pixel 3";
-@@ -91,3 +92,88 @@
+@@ -91,3 +92,99 @@
  &wifi {
  	qcom,calibration-variant = "Google_blueline";
  };
@@ -50,6 +50,12 @@
 +	memory-region = <&slpi_mem>;
 +
 +	status = "okay";
++
++	glink-edge {
++		fastrpc {
++			qcom,vmids = <QCOM_SCM_VMID_HLOS QCOM_SCM_VMID_SSC_Q6>;
++		};
++	};
 +};
 +
 +&wcd9340 {
@@ -69,9 +75,14 @@
 +
 +&sound {
 +	audio-routing =
++		"RX_BIAS", "MCLK",
++		"DMIC0", "MCLK",
 +		"DMIC0", "MIC BIAS1",
++		"DMIC3", "MCLK",
 +		"DMIC3", "MIC BIAS3",
-+		"DMIC4", "MIC BIAS4";
++		"DMIC4", "MCLK",
++		"DMIC4", "MIC BIAS4",
++		"DMIC4", "MIC BIAS1";
 +
 +	mm2-dai-link {
 +		link-name = "MultiMedia2";
