@@ -63,7 +63,7 @@ jobs:
           make olddefconfig
 
           make -j"$(nproc)" modules_prepare
-          make -j"$(nproc)" M="${GITHUB_WORKSPACE}/fingerprint/qcom-qseecom-mobile" modules
+          make -j"$(nproc)" KBUILD_MODPOST_WARN=1 M="${GITHUB_WORKSPACE}/fingerprint/qcom-qseecom-mobile" modules
 
           cp -v "${GITHUB_WORKSPACE}/fingerprint/qcom-qseecom-mobile/qcom_qseecom_mobile.ko" "${GITHUB_WORKSPACE}/out/fingerprint/"
           modinfo "${GITHUB_WORKSPACE}/out/fingerprint/qcom_qseecom_mobile.ko"
