@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+"""Blueline Power & Bypass Charge Control (Native Wayland GTK3)."""
+
+import os
+import sys
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+
+APP_ID = "org.blueline.power"
+CHARGER_DIR = Path("/sys/class/power_supply/pmi8998-charger")
+BATTERY_DIR = Path("/sys/class/power_supply/qcom-battery")
+WIRELESS_DIR = Path("/sys/class/power_supply/wireless")
+TCPM_GLOB = "/sys/class/power_supply/tcpm-source-psy-*"
+CHARGE_BEHAVIOUR_PATH = CHARGER_DIR / "charge_behaviour"
+
+CSS = b"""
+window {
+    background-color: #16181d;
+    color: #eef1f6;
+}
+headerbar {
+    background-color: #1e2128;
+    color: #eef1f6;
+    border-bottom: 1px solid #2b303b;
+}
+.card {
+    background-color: #20242c;
+    border-radius: 14px;
+    padding: 14px 16px;
+    border: 1px solid #2e3440;
+}
+.section-title {
+    font-weight: bold;
+    font-size: 13px;
+    color: #8f9bb3;
+    margin-bottom: 6px;
+}
+.big-pct {
+    font-size: 36px;
+    font-weight: bold;
+    color: #6ee7b7;
+}
+.status-badge {
+    font-size: 14px;
+    font-weight: bold;
+    color: #93c5fd;
+}
+.metric-val {
+    font-size: 15px;
+    font-weight: bold;
+    color: #f3f4f6;
+}
+.metric-key {
+    font-size: 12px;
+    color: #9ca3af;
+}
+button.mode-btn {
+    padding: 14px 12px;
+    border-radius: 12px;
+    font-size: 14px;
+    font-weight: bold;
+    background-image: none;
+    background-color: #2a2f3a;
+    color: #e5e7eb;
+    border: 1px solid #3b4252;
+}
+button.mode-btn:hover {
+    background-color: #343b49;
+}
+button.mode-btn.active-auto {
+    background-color: #2563eb;
+    color: #ffffff;
+    border-color: #3b82f6;
+}
+button.mode-btn.active-bypass {
+    background-color: #059669;
+    color: #ffffff;
+    border-color: #10b981;
+}
+button.mode-btn.active-discharge {
+    background-color: #d97706;
+    color: #ffffff;
+    border-color: #f59e0b;
+}
+.hint-label {
+    font-size: 12px;
+    color: #9ca3af;
+}
+.err-label {
+    font-size: 12px;
+    color: #f87171;
+}
+"""
+
+
+def read_text(path: Path, default: str = "") -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except Exception:
+        return default
+
+
+def read_int(path: Path, default: int = 0) -> int:
+    try:
+        return int(path.read_text(encoding="utf-8").strip())
+    except Exception:
+        return default
+
+
+def find_tcpm_dir() -> Path | None:
+    psy_root = Path("/sys/class/power_supply")
+    if not psy_root.is_dir():
+        return None
+    for p in psy_root.iterdir():
+        if p.name.startswith("tcpm-source-psy-"):
+            return p
+    return None
+
+
+def parse_charge_behaviour(raw: str) -> str:
+    for token in raw.split():
+        if token.startswith("[") and token.endswith("]"):
+            return token[1:-1]
+    return raw.strip() or "unknown"
+
+
+class PowerWindow(Gtk.ApplicationWindow):
+    def __init__(self, app: Gtk.Application):
+        super().__init__(application=app, title="电源与旁路控制")
+        self.set_default_size(440, 620)
+        self.tcpm_dir = find_tcpm_dir()
+        self.limit_pct = 0  # 0 = off, else 60 / 70 / 80
+
+        # HeaderBar
+        header = Gtk.HeaderBar()
+        header.set_show_close_button(True)
+        header.set_title("电源与旁路控制")
+        header.set_subtitle("Pixel 3 · PMI8998")
+        self.set_titlebar(header)
+
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.add(scroll)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        root.set_border_width(16)
+        scroll.add(root)
+
+        # Card 1: Battery summary
+        batt_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        batt_card.get_style_context().add_class("card")
+        root.pack_start(batt_card, False, False, 0)
+
+        top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        batt_card.pack_start(top_row, False, False, 0)
+
+        self.lbl_pct = Gtk.Label(label="--%")
+        self.lbl_pct.get_style_context().add_class("big-pct")
+        self.lbl_pct.set_xalign(0.0)
+        top_row.pack_start(self.lbl_pct, False, False, 0)
+
+        status_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        status_box.set_valign(Gtk.Align.CENTER)
+        top_row.pack_start(status_box, True, True, 0)
+
+        self.lbl_status = Gtk.Label(label="状态: --")
+        self.lbl_status.get_style_context().add_class("status-badge")
+        self.lbl_status.set_xalign(0.0)
+        status_box.pack_start(self.lbl_status, False, False, 0)
+
+        self.lbl_mode = Gtk.Label(label="当前模式: --")
+        self.lbl_mode.get_style_context().add_class("hint-label")
+        self.lbl_mode.set_xalign(0.0)
+        status_box.pack_start(self.lbl_mode, False, False, 0)
+
+        grid = Gtk.Grid()
+        grid.set_column_spacing(12)
+        grid.set_row_spacing(8)
+        grid.set_column_homogeneous(True)
+        batt_card.pack_start(grid, False, False, 0)
+
+        self.lbl_volt = self._add_metric(grid, 0, 0, "电池电压")
+        self.lbl_curr = self._add_metric(grid, 1, 0, "电池电流")
+        self.lbl_power = self._add_metric(grid, 2, 0, "实时功率")
+        self.lbl_temp = self._add_metric(grid, 0, 1, "电池温度")
+        self.lbl_pd = self._add_metric(grid, 1, 1, "USB-PD 输入")
+        self.lbl_wl = self._add_metric(grid, 2, 1, "无线充电")
+
+        # Card 2: Mode switcher
+        mode_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        mode_card.get_style_context().add_class("card")
+        root.pack_start(mode_card, False, False, 0)
+
+        lbl_mtitle = Gtk.Label(label="充电模式控制 (charge_behaviour)")
+        lbl_mtitle.get_style_context().add_class("section-title")
+        lbl_mtitle.set_xalign(0.0)
+        mode_card.pack_start(lbl_mtitle, False, False, 0)
+
+        self.btn_auto = Gtk.Button(label="正常充电 (auto)")
+        self.btn_bypass = Gtk.Button(label="旁路供电 · 不充不放 (inhibit-charge)")
+        self.btn_discharge = Gtk.Button(label="强制电池放电 (force-discharge)")
+
+        for btn, mode in [
+            (self.btn_auto, "auto"),
+            (self.btn_bypass, "inhibit-charge"),
+            (self.btn_discharge, "force-discharge"),
+        ]:
+            btn.get_style_context().add_class("mode-btn")
+            btn.connect("clicked", self._on_mode_clicked, mode)
+            mode_card.pack_start(btn, False, False, 0)
+
+        self.lbl_feedback = Gtk.Label(
+            label="旁路供电模式下由 USB 直接供电，电池几乎不充不放，适合常通电中枢。"
+        )
+        self.lbl_feedback.set_line_wrap(True)
+        self.lbl_feedback.set_xalign(0.0)
+        self.lbl_feedback.get_style_context().add_class("hint-label")
+        mode_card.pack_start(self.lbl_feedback, False, False, 0)
+
+        # Card 3: Optional charge cap helper
+        cap_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        cap_card.get_style_context().add_class("card")
+        root.pack_start(cap_card, False, False, 0)
+
+        lbl_ctitle = Gtk.Label(label="电量上限自动旁路（保持本窗口运行时生效）")
+        lbl_ctitle.get_style_context().add_class("section-title")
+        lbl_ctitle.set_xalign(0.0)
+        cap_card.pack_start(lbl_ctitle, False, False, 0)
+
+        cap_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        cap_row.set_homogeneous(True)
+        cap_card.pack_start(cap_row, False, False, 0)
+
+        self.cap_buttons = {}
+        for pct, label in [(0, "关闭"), (60, "60%"), (75, "75%"), (80, "80%")]:
+            b = Gtk.Button(label=label)
+            b.get_style_context().add_class("mode-btn")
+            b.connect("clicked", self._on_cap_clicked, pct)
+            cap_row.pack_start(b, True, True, 0)
+            self.cap_buttons[pct] = b
+        self._update_cap_styles()
+
+        self.show_all()
+        self._refresh()
+        GLib.timeout_add_seconds(1, self._refresh)
+
+    def _add_metric(self, grid: Gtk.Grid, col: int, row: int, title: str) -> Gtk.Label:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        k = Gtk.Label(label=title)
+        k.get_style_context().add_class("metric-key")
+        k.set_xalign(0.0)
+        v = Gtk.Label(label="--")
+        v.get_style_context().add_class("metric-val")
+        v.set_xalign(0.0)
+        box.pack_start(k, False, False, 0)
+        box.pack_start(v, False, False, 0)
+        grid.attach(box, col, row, 1, 1)
+        return v
+
+    def _set_mode(self, mode: str) -> bool:
+        try:
+            CHARGE_BEHAVIOUR_PATH.write_text(mode + "\n", encoding="utf-8")
+            self.lbl_feedback.get_style_context().remove_class("err-label")
+            self.lbl_feedback.get_style_context().add_class("hint-label")
+            self.lbl_feedback.set_text(f"已切换到 {mode}")
+            return True
+        except Exception as exc:
+            self.lbl_feedback.get_style_context().remove_class("hint-label")
+            self.lbl_feedback.get_style_context().add_class("err-label")
+            self.lbl_feedback.set_text(f"写入失败: {exc}")
+            return False
+
+    def _on_mode_clicked(self, _btn, mode: str):
+        self.limit_pct = 0
+        self._update_cap_styles()
+        self._set_mode(mode)
+        self._refresh()
+
+    def _on_cap_clicked(self, _btn, pct: int):
+        self.limit_pct = pct
+        self._update_cap_styles()
+        self._refresh()
+
+    def _update_cap_styles(self):
+        for pct, btn in self.cap_buttons.items():
+            ctx = btn.get_style_context()
+            if pct == self.limit_pct:
+                ctx.add_class("active-bypass")
+            else:
+                ctx.remove_class("active-bypass")
+
+    def _refresh(self) -> bool:
+        cap = read_int(BATTERY_DIR / "capacity", -1)
+        status = read_text(BATTERY_DIR / "status", "Unknown")
+        v_uv = read_int(BATTERY_DIR / "voltage_now", 0)
+        i_ua = read_int(BATTERY_DIR / "current_now", 0)
+        temp_t = read_int(BATTERY_DIR / "temp", 0)
+
+        mode = parse_charge_behaviour(read_text(CHARGE_BEHAVIOUR_PATH, ""))
+
+        # Auto-cap logic
+        if self.limit_pct > 0 and cap >= 0:
+            if cap >= self.limit_pct and mode != "inhibit-charge":
+                self._set_mode("inhibit-charge")
+                mode = "inhibit-charge"
+            elif cap <= self.limit_pct - 5 and mode != "auto":
+                self._set_mode("auto")
+                mode = "auto"
+
+        self.lbl_pct.set_text(f"{cap}%" if cap >= 0 else "--%")
+        status_map = {
+            "Charging": "充电中",
+            "Discharging": "放电中",
+            "Not charging": "未充电（旁路）",
+            "Full": "已充满",
+        }
+        self.lbl_status.set_text(f"状态: {status_map.get(status, status)}")
+        self.lbl_mode.set_text(f"当前模式: {mode}")
+
+        v_v = v_uv / 1_000_000.0
+        i_ma = i_ua / 1000.0
+        p_w = v_v * (i_ma / 1000.0)
+        self.lbl_volt.set_text(f"{v_v:.3f} V")
+        self.lbl_curr.set_text(f"{i_ma:+.0f} mA")
+        self.lbl_power.set_text(f"{p_w:+.2f} W")
+        self.lbl_temp.set_text(f"{temp_t / 10.0:.1f} °C")
+
+        if self.tcpm_dir and read_int(self.tcpm_dir / "online", 0):
+            pd_v = read_int(self.tcpm_dir / "voltage_now", 0) / 1_000_000.0
+            pd_a = read_int(self.tcpm_dir / "current_now", 0) / 1_000_000.0
+            self.lbl_pd.set_text(f"{pd_v:.1f}V / {pd_a:.1f}A")
+        else:
+            self.lbl_pd.set_text("未接入")
+
+        if WIRELESS_DIR.is_dir() and read_int(WIRELESS_DIR / "online", 0):
+            self.lbl_wl.set_text("在线")
+        else:
+            self.lbl_wl.set_text("离线")
+
+        for btn, cls in [
+            (self.btn_auto, "active-auto"),
+            (self.btn_bypass, "active-bypass"),
+            (self.btn_discharge, "active-discharge"),
+        ]:
+            btn.get_style_context().remove_class(cls)
+        if mode == "auto":
+            self.btn_auto.get_style_context().add_class("active-auto")
+        elif mode == "inhibit-charge":
+            self.btn_bypass.get_style_context().add_class("active-bypass")
+        elif mode == "force-discharge":
+            self.btn_discharge.get_style_context().add_class("active-discharge")
+
+        return True
+
+
+class PowerApp(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.FLAGS_NONE)
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS)
+        screen = Gdk.Screen.get_default()
+        if screen is not None:
+            Gtk.StyleContext.add_provider_for_screen(
+                screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+    def do_activate(self):
+        win = self.props.active_window
+        if not win:
+            win = PowerWindow(self)
+        win.present()
+
+
+def main() -> int:
+    os.environ.setdefault("GDK_BACKEND", "wayland")
+    app = PowerApp()
+    return app.run(sys.argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

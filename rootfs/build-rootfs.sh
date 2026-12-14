@@ -47,6 +47,7 @@ BASE_PKGS=(
   fprintd
   libpam-fprintd
   python3-gi
+  gir1.2-gtk-3.0
   gir1.2-gtk-4.0
   gir1.2-adw-1
   pkexec

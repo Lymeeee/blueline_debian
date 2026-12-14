@@ -1,0 +1,2 @@
+# Allow plugdev users (debian) to switch qcom_smbx charge_behaviour without root password
+SUBSYSTEM=="power_supply", KERNEL=="pmi8998-charger", RUN+="/bin/chgrp plugdev /sys$devpath/charge_behaviour", RUN+="/bin/chmod 0664 /sys$devpath/charge_behaviour"

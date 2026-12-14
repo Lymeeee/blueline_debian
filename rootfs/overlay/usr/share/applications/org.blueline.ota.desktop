@@ -1,11 +1,10 @@
 [Desktop Entry]
-Name=System Update
-Name[zh_CN]=系统更新
-Comment=Check and install Blueline Debian OTA updates
-Comment[zh_CN]=检查并安装 Blueline Debian OTA 更新
-Exec=env GDK_BACKEND=x11 /usr/local/bin/blueline-ota
-Icon=software-update-available
-Terminal=false
 Type=Application
+Name=系统更新
+Name[en]=System Update (Blueline OTA)
+Comment=检查并安装 Pixel 3 Debian 内核与系统更新
+Exec=/usr/local/bin/blueline-ota
+Icon=system-software-update
+Terminal=false
 Categories=System;Settings;
-Keywords=OTA;Update;Firmware;Kernel;
+StartupNotify=true

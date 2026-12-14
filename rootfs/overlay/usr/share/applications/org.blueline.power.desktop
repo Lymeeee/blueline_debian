@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=电源与旁路控制
+Name[en]=Power & Bypass Control
+Comment=控制 Pixel 3 充电、旁路供电与电池状态监控
+Exec=/usr/local/bin/blueline-power
+Icon=battery
+Terminal=false
+Categories=System;Settings;Utility;
+StartupNotify=true
