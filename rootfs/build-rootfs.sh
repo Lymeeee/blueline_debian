@@ -22,6 +22,7 @@ rm -rf "${ROOTFS_DIR}"
 # Base packages from pure Debian mainline (trixie)
 BASE_PKGS=(
   systemd-sysv
+  systemd-timesyncd
   initramfs-tools
   udev
   dbus
@@ -289,6 +290,7 @@ update-alternatives --set regulatory.db /lib/firmware/regulatory.db-upstream || 
 
 # Enable Qualcomm mainline & bringup services
 systemctl enable ssh || true
+systemctl enable systemd-timesyncd.service || true
 systemctl enable NetworkManager || true
 systemctl enable ModemManager || true
 systemctl enable zramswap || true
