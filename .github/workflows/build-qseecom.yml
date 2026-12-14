@@ -18,7 +18,7 @@ on:
       full_kernel:
         description: 'Build full kernel Image.gz + deb (needed when lockdown/config changes)'
         required: false
-        default: 'true'
+        default: 'false'
         type: string
 
 permissions:
@@ -28,9 +28,41 @@ env:
   KERNEL_TAG: ${{ inputs.kernel_tag || 'sdm845-7.3.7-r0' }}
 
 jobs:
+  build-fingerprintd:
+    name: Build tz-qsee-fingerprintd + blueline_fpc plugin
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build pkg-config libglib2.0-dev
+
+      - name: Build tz-qsee-fingerprintd and plugins
+        run: |
+          set -euo pipefail
+          cd fingerprint/tz-qsee-fingerprintd
+          meson setup build --prefix=/usr --libdir=lib/aarch64-linux-gnu
+          ninja -C build
+          DESTDIR="${GITHUB_WORKSPACE}/out/tzfp-stage" ninja -C build install
+          install -Dm644 data/tz-qsee-fingerprintd.service "${GITHUB_WORKSPACE}/out/tzfp-stage/usr/lib/systemd/system/tz-qsee-fingerprintd.service"
+          install -Dm644 data/dbus-1/net.reactivated.Fprint.conf "${GITHUB_WORKSPACE}/out/tzfp-stage/usr/share/dbus-1/system.d/net.reactivated.Fprint.conf"
+          tar -C "${GITHUB_WORKSPACE}/out/tzfp-stage" -czf "${GITHUB_WORKSPACE}/out/tz-qsee-fingerprintd-blueline.tar.gz" .
+          ls -lh "${GITHUB_WORKSPACE}/out/tz-qsee-fingerprintd-blueline.tar.gz"
+
+      - name: Upload tz-qsee-fingerprintd tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: blueline-tz-qsee-fingerprintd
+          path: out/tz-qsee-fingerprintd-blueline.tar.gz
+          retention-days: 7
+
   build-kernel-qseecom:
     name: Build Full Kernel + qcom_qseecom_mobile (${{ inputs.kernel_tag || 'sdm845-7.3.7-r0' }})
-    if: ${{ inputs.full_kernel != 'false' }}
+    if: ${{ inputs.full_kernel == 'true' }}
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
