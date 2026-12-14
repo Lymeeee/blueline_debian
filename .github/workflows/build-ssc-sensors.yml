@@ -1,0 +1,56 @@
+name: Build libssc + iio-sensor-proxy (Qualcomm SSC Sensors)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/fingerprint-qseecom
+    paths:
+      - '.github/workflows/build-ssc-sensors.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-ssc-sensors:
+    name: Build libssc + iio-sensor-proxy (arm64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build pkg-config git ca-certificates \
+            libglib2.0-dev libgudev-1.0-dev libqmi-glib-dev libqrtr-glib-dev \
+            libprotobuf-c-dev protobuf-c-compiler libpolkit-gobject-1-dev \
+            systemd udev
+
+      - name: Build libssc
+        run: |
+          set -euo pipefail
+          git clone --depth=1 https://codeberg.org/DylanVanAssche/libssc.git libssc
+          cd libssc
+          meson setup build --prefix=/usr --libdir=lib/aarch64-linux-gnu -Dgtk_doc=false
+          ninja -C build
+          sudo ninja -C build install
+          mkdir -p "${GITHUB_WORKSPACE}/out/stage"
+          DESTDIR="${GITHUB_WORKSPACE}/out/stage" ninja -C build install
+
+      - name: Build iio-sensor-proxy with SSC support
+        run: |
+          set -euo pipefail
+          git clone --depth=1 https://gitlab.freedesktop.org/hadess/iio-sensor-proxy.git iio-sensor-proxy
+          cd iio-sensor-proxy
+          meson setup build --prefix=/usr --libdir=lib/aarch64-linux-gnu \
+            -Dssc-support=enabled -Dgtk_doc=false -Dgeoclue-user=geoclue
+          ninja -C build
+          DESTDIR="${GITHUB_WORKSPACE}/out/stage" ninja -C build install
+          tar --owner=0 --group=0 -C "${GITHUB_WORKSPACE}/out/stage" -czf "${GITHUB_WORKSPACE}/out/ssc-sensors-blueline-arm64.tar.gz" .
+          ls -lh "${GITHUB_WORKSPACE}/out/ssc-sensors-blueline-arm64.tar.gz"
+
+      - name: Upload SSC sensors artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: blueline-ssc-sensors-arm64
+          path: out/ssc-sensors-blueline-arm64.tar.gz
+          retention-days: 7
