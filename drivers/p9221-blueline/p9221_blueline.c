@@ -174,7 +174,7 @@ static int p9221_probe(struct i2c_client *client)
 		p->slct_gpio = NULL;
 
 	psy_cfg.drv_data = p;
-	psy_cfg.of_node = client->dev.of_node;
+	psy_cfg.fwnode = dev_fwnode(&client->dev);
 
 	p->psy = devm_power_supply_register(&client->dev, &p9221_psy_desc, &psy_cfg);
 	if (IS_ERR(p->psy))
