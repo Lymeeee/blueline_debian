@@ -23,6 +23,7 @@ rm -rf "${ROOTFS_DIR}"
 BASE_PKGS=(
   systemd-sysv
   systemd-timesyncd
+  systemd-resolved
   initramfs-tools
   udev
   dbus
@@ -291,6 +292,7 @@ update-alternatives --set regulatory.db /lib/firmware/regulatory.db-upstream || 
 # Enable Qualcomm mainline & bringup services
 systemctl enable ssh || true
 systemctl enable systemd-timesyncd.service || true
+systemctl enable systemd-resolved.service || true
 systemctl enable NetworkManager || true
 systemctl enable ModemManager || true
 systemctl enable zramswap || true
@@ -304,7 +306,6 @@ systemctl enable pd-mapper.service || true
 systemctl enable tqftpserv.service || true
 systemctl enable iio-sensor-proxy.service || true
 systemctl enable upower.service || true
-systemctl enable hexagonrpcd.service || true
 systemctl enable blueline-sched-tune.service || true
 if [ "${PROFILE}" = "denial" ]; then
   mkdir -p /etc/apt/keyrings
