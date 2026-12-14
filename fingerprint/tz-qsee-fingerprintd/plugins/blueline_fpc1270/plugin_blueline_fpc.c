@@ -454,22 +454,10 @@ static int blueline_enroll_step(int qsee_fd, int *stages_remaining)
 		if (ta_st != 0) {
 			/* Dump TA debug log (group 12, cmd 0) to diagnose END_ENROL failure */
 			uint8_t logbuf[0x1010];
-			struct qseecom_mobile_send_mod_cmd mod = {0};
-			uint8_t qreq[64] = {0}, qrsp[64] = {0};
 			memset(logbuf, 0, sizeof(logbuf));
 			*(uint32_t *)(logbuf + 0) = FPC_GRP_DEBUG;
 			*(uint32_t *)(logbuf + 4) = FPC_CMD_GET_TA_LOG;
-			*(uint32_t *)(logbuf + 8) = 0;
-			*(uint32_t *)(qreq + 0) = sizeof(logbuf);
-			mod.app_id = s_fpc.app_id;
-			mod.req_ptr = (uint64_t)(uintptr_t)qreq;
-			mod.req_len = sizeof(qreq);
-			mod.rsp_ptr = (uint64_t)(uintptr_t)qrsp;
-			mod.rsp_len = sizeof(qrsp);
-			mod.buf_ptr = (uint64_t)(uintptr_t)logbuf;
-			mod.buf_len = sizeof(logbuf);
-			mod.phys_offset = 4;
-			if (ioctl(qsee_fd, QSEECOM_MOBILE_IOC_SEND_MODIFIED_CMD, &mod) == 0) {
+			if (fpc_send_buf(qsee_fd, logbuf, sizeof(logbuf), NULL) == 0) {
 				logbuf[sizeof(logbuf) - 1] = '\0';
 				g_warning("blueline_fpc: TA log: %.512s", (char *)(logbuf + 16));
 			}
