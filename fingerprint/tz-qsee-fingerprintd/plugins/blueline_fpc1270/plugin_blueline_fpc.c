@@ -62,7 +62,12 @@
 #define FPC_CMD_SET_GID			9U
 #define FPC_CMD_GET_DB_ID		10U
 
+#define FPC_GRP_DEBUG		12U
+#define FPC_CMD_GET_TA_LOG	0U
+
 #define FPC_CAPTURE_RETRY	0x107
+#define FPC_ENROL_PROGRESS	271	/* 0x10f: sample accepted, more taps needed */
+#define FPC_ENROL_LOW_COVERAGE	275	/* 0x113: partial/duplicate area, still progressed */
 
 struct fpc_state {
 	uint32_t app_id;
@@ -366,8 +371,7 @@ static int blueline_init(int qsee_fd)
 	/* Put sensor to sleep until enroll/verify */
 	fpc_cmd88(qsee_fd, FPC_GRP_SENSOR, FPC_CMD_DEEP_SLEEP, 0, NULL, NULL);
 
-	/* Set active GID and load existing template DB (or empty DB on first boot) */
-	fpc_cmd88(qsee_fd, FPC_GRP_BIO, FPC_CMD_SET_GID, FPC_DEFAULT_GID, NULL, &ta_st);
+	/* Load existing template DB (or empty DB on first boot), THEN set active GID */
 	ret = fpc_db_cmd(qsee_fd, FPC_CMD_DB_LOAD, FPC_DB_PATH);
 	if (ret != 0) {
 		g_message("blueline_fpc: no existing template DB (status=%d), loading empty DB", ret);
@@ -375,6 +379,7 @@ static int blueline_init(int qsee_fd)
 	} else {
 		g_message("blueline_fpc: loaded template DB from %s", FPC_DB_PATH);
 	}
+	fpc_cmd88(qsee_fd, FPC_GRP_BIO, FPC_CMD_SET_GID, FPC_DEFAULT_GID, NULL, &ta_st);
 
 	g_message("blueline_fpc: initialized FPC1270 successfully");
 	return 0;
@@ -400,6 +405,7 @@ static int blueline_enroll_start(int qsee_fd, const char *user, const char *fing
 	s_fpc.armed_for_touch = false;
 	s_fpc.wait_finger_lift = false;
 
+	fpc_cmd88(qsee_fd, FPC_GRP_BIO, FPC_CMD_SET_GID, FPC_DEFAULT_GID, NULL, &ta_st);
 	ret = fpc_cmd88(qsee_fd, FPC_GRP_BIO, FPC_CMD_BEGIN_ENROL, 0, NULL, &ta_st);
 	if (ret < 0 || ta_st != 0) {
 		g_warning("blueline_fpc: BEGIN_ENROL failed (ret=%d ta=%d)", ret, ta_st);
@@ -432,19 +438,42 @@ static int blueline_enroll_step(int qsee_fd, int *stages_remaining)
 	ret = fpc_cmd88(qsee_fd, FPC_GRP_BIO, FPC_CMD_ENROL, 0, &remaining, &ta_st);
 	if (ret < 0)
 		return ret;
-	if (ta_st != 0) {
+	if (ta_st != 0 && ta_st != FPC_ENROL_PROGRESS && ta_st != FPC_ENROL_LOW_COVERAGE) {
 		g_message("blueline_fpc: ENROL returned ta_st=%d remaining=%u", ta_st, remaining);
 		return -EBADMSG;
 	}
 
-	g_message("blueline_fpc: enroll sample accepted, remaining=%u", remaining);
+	g_message("blueline_fpc: enroll sample accepted (ta_st=%d), remaining=%u", ta_st, remaining);
 	if (stages_remaining)
 		*stages_remaining = (int)remaining;
 
-	if (remaining == 0) {
+	if (remaining == 0 && ta_st == 0) {
 		ret = fpc_cmd88(qsee_fd, FPC_GRP_BIO, FPC_CMD_END_ENROL, 0, &new_tid, &ta_st);
 		g_message("blueline_fpc: END_ENROL ret=%d ta_st=%d new_tid=0x%08x",
 			  ret, ta_st, new_tid);
+		if (ta_st != 0) {
+			/* Dump TA debug log (group 12, cmd 0) to diagnose END_ENROL failure */
+			uint8_t logbuf[0x1010];
+			struct qseecom_mobile_send_mod_cmd mod = {0};
+			uint8_t qreq[64] = {0}, qrsp[64] = {0};
+			memset(logbuf, 0, sizeof(logbuf));
+			*(uint32_t *)(logbuf + 0) = FPC_GRP_DEBUG;
+			*(uint32_t *)(logbuf + 4) = FPC_CMD_GET_TA_LOG;
+			*(uint32_t *)(logbuf + 8) = 0;
+			*(uint32_t *)(qreq + 0) = sizeof(logbuf);
+			mod.app_id = s_fpc.app_id;
+			mod.req_ptr = (uint64_t)(uintptr_t)qreq;
+			mod.req_len = sizeof(qreq);
+			mod.rsp_ptr = (uint64_t)(uintptr_t)qrsp;
+			mod.rsp_len = sizeof(qrsp);
+			mod.buf_ptr = (uint64_t)(uintptr_t)logbuf;
+			mod.buf_len = sizeof(logbuf);
+			mod.phys_offset = 4;
+			if (ioctl(qsee_fd, QSEECOM_MOBILE_IOC_SEND_MODIFIED_CMD, &mod) == 0) {
+				logbuf[sizeof(logbuf) - 1] = '\0';
+				g_warning("blueline_fpc: TA log: %.512s", (char *)(logbuf + 16));
+			}
+		}
 		fpc_store_db(qsee_fd);
 		fpc_cmd88(qsee_fd, FPC_GRP_SENSOR, FPC_CMD_DEEP_SLEEP, 0, NULL, NULL);
 	}
