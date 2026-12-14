@@ -1,0 +1,8 @@
+# Google Pixel 3 (blueline, SDM845 IPA v3.5.1) dmail configuration
+[data]
+ipa_netdev = "rmnet_ipa0"
+dpm = { ep_type = "embedded", iface = 1, rx = 1, tx = 4 }
+qmap = "v4"
+dl_datagrams = 16
+dl_datagram_size = 8192
+mtu_max = 1492

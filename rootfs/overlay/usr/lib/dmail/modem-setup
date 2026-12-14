@@ -1,0 +1,31 @@
+#!/bin/bash
+# Pixel 3 (blueline, SDM845) modem-setup for dmail:
+# Modem remoteproc is named 4080000.remoteproc (or modem) and is managed
+# alongside rmtfs.service, pd-mapper.service, and tqftpserv.service.
+set -euo pipefail
+
+mss=""
+for p in /sys/class/remoteproc/remoteproc*; do
+	name="$(cat "$p/name" 2>/dev/null || true)"
+	if [[ "$name" == "modem" || "$name" == "4080000.remoteproc" ]]; then
+		mss="$p"
+		break
+	fi
+done
+
+if [[ -z "$mss" ]]; then
+	echo "modem-setup: no modem remoteproc found" >&2
+	exit 1
+fi
+
+state="$(cat "$mss/state" 2>/dev/null || true)"
+if [[ "$state" == "crashed" ]]; then
+	echo stop > "$mss/state" || true
+	state="offline"
+fi
+
+if [[ "$state" != "running" ]]; then
+	echo start > "$mss/state"
+fi
+
+exit 0

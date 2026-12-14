@@ -1,0 +1,45 @@
+name: Build dmail (Phonewave Modem & Location Daemon)
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/fingerprint-qseecom
+    paths:
+      - '.github/workflows/build-dmail.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-dmail:
+    name: Build dmail + dmailctl (arm64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - name: Install Rust and build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config git curl ca-certificates
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Clone phonewave and build dmail
+        run: |
+          set -euo pipefail
+          git clone --depth=1 https://github.com/denialwm/phonewave.git phonewave
+          cd phonewave/services/modem/dmail
+          make PREFIX=/usr
+          mkdir -p "${GITHUB_WORKSPACE}/out/dmail-stage"
+          make DESTDIR="${GITHUB_WORKSPACE}/out/dmail-stage" PREFIX=/usr install
+          tar --owner=0 --group=0 -C "${GITHUB_WORKSPACE}/out/dmail-stage" -czf "${GITHUB_WORKSPACE}/out/dmail-blueline-arm64.tar.gz" .
+          ls -lh "${GITHUB_WORKSPACE}/out/dmail-blueline-arm64.tar.gz"
+
+      - name: Upload dmail artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: blueline-dmail-arm64
+          path: out/dmail-blueline-arm64.tar.gz
+          retention-days: 7
