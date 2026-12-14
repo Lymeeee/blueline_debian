@@ -1,0 +1,189 @@
+From: Lyme <lyme@blueline>
+Subject: [PATCH] soc: qcom: add smp2p_sleepstate driver and blueline SLPI sleepstate entry
+
+Google Pixel 3 (blueline) SLPI firmware runs CHRE/ASH (`sar.cc`), which
+calls `SeeHelper::init()` and waits 10 seconds for the `remote_proc_state`
+SEE sensor. Inside SLPI, `sns_remote_proc_state_sensor.c` waits for the
+APSS SMP2P outbound entry `"sleepstate"` (bit 12 = APSS awake) on
+`smp2p-slpi`. Without this entry, `remote_proc_state` never registers
+and SLPI fatals every 9.89s with:
+
+  err_qdi.c:456:EF:sensor_process:1:sar.cc:27:chre_utils fatal
+
+Add a lightweight `qcom,smp2p-sleepstate` driver that asserts bit 12
+(`PROC_AWAKE_ID`) on probe and toggles it across suspend/resume, and
+wire up the `"sleepstate"` SMP2P entries on `smp2p-slpi` for blueline.
+
+---
+ arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts | 24 +++++++
+ drivers/soc/qcom/Makefile                           |  2 +-
+ drivers/soc/qcom/smp2p_sleepstate.c                 | 92 +++++++++++++++++++++
+ 3 files changed, 117 insertions(+), 1 deletion(-)
+ create mode 100644 drivers/soc/qcom/smp2p_sleepstate.c
+
+diff --git a/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts b/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
+index 111111111111..222222222222 100644
+--- a/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
++++ b/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
+@@ -192,5 +192,29 @@
+ &cci_i2c0 {
+ 	camera@1a {
+ 		/delete-property/ lens-focus;
+ 	};
+ };
++
++/ {
++	smp2p-slpi {
++		sleepstate_smp2p_out: sleepstate-out {
++			qcom,entry-name = "sleepstate";
++			#qcom,smem-state-cells = <1>;
++		};
++
++		sleepstate_smp2p_in: sleepstate-in {
++			qcom,entry-name = "sleepstate";
++			interrupt-controller;
++			#interrupt-cells = <2>;
++		};
++	};
++
++	smp2p-sleepstate {
++		compatible = "qcom,smp2p-sleepstate";
++		qcom,smem-states = <&sleepstate_smp2p_out 12>;
++		interrupt-parent = <&sleepstate_smp2p_in>;
++		interrupts = <0 IRQ_TYPE_EDGE_RISING>;
++	};
++};
+diff --git a/drivers/soc/qcom/Makefile b/drivers/soc/qcom/Makefile
+index 111111111111..222222222222 100644
+--- a/drivers/soc/qcom/Makefile
++++ b/drivers/soc/qcom/Makefile
+@@ -28,7 +28,7 @@ obj-$(CONFIG_QCOM_SMEM) +=	qcom_smem.o
+ obj-$(CONFIG_QCOM_SMEM_STATE) += smem_state.o
+ CFLAGS_smp2p.o := -I$(src)
+-obj-$(CONFIG_QCOM_SMP2P)	+= smp2p.o
++obj-$(CONFIG_QCOM_SMP2P)	+= smp2p.o smp2p_sleepstate.o
+ obj-$(CONFIG_QCOM_SMSM)	+= smsm.o
+ obj-$(CONFIG_QCOM_SOCINFO)	+= socinfo.o
+ obj-$(CONFIG_QCOM_SPM)		+= spm.o
+diff --git a/drivers/soc/qcom/smp2p_sleepstate.c b/drivers/soc/qcom/smp2p_sleepstate.c
+new file mode 100644
+index 000000000000..111111111111
+--- /dev/null
++++ b/drivers/soc/qcom/smp2p_sleepstate.c
+@@ -0,0 +1,116 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Qualcomm SMP2P APSS sleepstate notifier for SLPI/remoteproc sensors
++ */
++
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_wakeup.h>
++#include <linux/soc/qcom/smem_state.h>
++#include <linux/suspend.h>
++
++struct smp2p_sleepstate {
++	struct device *dev;
++	struct qcom_smem_state *state;
++	unsigned int awake_bit;
++	struct notifier_block pm_nb;
++};
++
++static int smp2p_sleepstate_pm_notify(struct notifier_block *nb,
++				      unsigned long event, void *unused)
++{
++	struct smp2p_sleepstate *ss =
++		container_of(nb, struct smp2p_sleepstate, pm_nb);
++	u32 mask = BIT(ss->awake_bit);
++
++	switch (event) {
++	case PM_SUSPEND_PREPARE:
++		qcom_smem_state_update_bits(ss->state, mask, 0);
++		break;
++	case PM_POST_SUSPEND:
++		qcom_smem_state_update_bits(ss->state, mask, mask);
++		break;
++	default:
++		break;
++	}
++
++	return NOTIFY_DONE;
++}
++
++static irqreturn_t smp2p_sleepstate_irq(int irq, void *data)
++{
++	struct smp2p_sleepstate *ss = data;
++
++	pm_wakeup_event(ss->dev, 200);
++	return IRQ_HANDLED;
++}
++
++static int smp2p_sleepstate_probe(struct platform_device *pdev)
++{
++	struct smp2p_sleepstate *ss;
++	int irq, ret;
++
++	ss = devm_kzalloc(&pdev->dev, sizeof(*ss), GFP_KERNEL);
++	if (!ss)
++		return -ENOMEM;
++
++	ss->dev = &pdev->dev;
++	ss->state = devm_qcom_smem_state_get(&pdev->dev, NULL, &ss->awake_bit);
++	if (IS_ERR(ss->state))
++		return dev_err_probe(&pdev->dev, PTR_ERR(ss->state),
++				     "failed to get sleepstate smem state\n");
++
++	ret = qcom_smem_state_update_bits(ss->state, BIT(ss->awake_bit),
++					  BIT(ss->awake_bit));
++	if (ret)
++		dev_warn(&pdev->dev, "initial awake bit update failed: %d\n", ret);
++
++	device_init_wakeup(&pdev->dev, true);
++
++	irq = platform_get_irq_optional(pdev, 0);
++	if (irq >= 0) {
++		ret = devm_request_irq(&pdev->dev, irq, smp2p_sleepstate_irq,
++				       IRQF_NO_SUSPEND, "smp2p-sleepstate", ss);
++		if (ret)
++			dev_warn(&pdev->dev, "failed to request sleepstate irq: %d\n", ret);
++		else
++			enable_irq_wake(irq);
++	}
++
++	ss->pm_nb.notifier_call = smp2p_sleepstate_pm_notify;
++	register_pm_notifier(&ss->pm_nb);
++	platform_set_drvdata(pdev, ss);
++
++	dev_info(&pdev->dev, "asserted APSS awake bit %u on SMP2P sleepstate\n",
++		 ss->awake_bit);
++	return 0;
++}
++
++static void smp2p_sleepstate_remove(struct platform_device *pdev)
++{
++	struct smp2p_sleepstate *ss = platform_get_drvdata(pdev);
++
++	unregister_pm_notifier(&ss->pm_nb);
++	qcom_smem_state_update_bits(ss->state, BIT(ss->awake_bit), 0);
++}
++
++static const struct of_device_id smp2p_sleepstate_of_match[] = {
++	{ .compatible = "qcom,smp2p-sleepstate" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, smp2p_sleepstate_of_match);
++
++static struct platform_driver smp2p_sleepstate_driver = {
++	.probe = smp2p_sleepstate_probe,
++	.remove = smp2p_sleepstate_remove,
++	.driver = {
++		.name = "qcom-smp2p-sleepstate",
++		.of_match_table = smp2p_sleepstate_of_match,
++	},
++};
++module_platform_driver(smp2p_sleepstate_driver);
++
++MODULE_DESCRIPTION("Qualcomm SMP2P sleepstate driver");
++MODULE_LICENSE("GPL");
