@@ -1575,7 +1575,7 @@ static void cs40l2x_create_led(struct cs40l2x_private *cs40l2x)
 	led_dev->max_brightness = LED_FULL;
 	led_dev->brightness_set = cs40l2x_vibe_brightness_set;
 	led_dev->default_trigger = "transient";
-	led_dev->flags = LED_BRIGHTNESS_FAST;
+	led_dev->flags = 0;
 
 	ret = led_classdev_register(dev, led_dev);
 	if (ret) {
@@ -2234,7 +2234,7 @@ static void cs40l2x_firmware_load(const struct firmware *fw, void *context)
 	if (ret)
 		goto err_rls_fw;
 
-	request_firmware_nowait(THIS_MODULE, FW_ACTION_HOTPLUG, CS40L2X_WT_NAME,
+	request_firmware_nowait(THIS_MODULE, FW_ACTION_UEVENT, CS40L2X_WT_NAME,
 			dev, GFP_KERNEL, cs40l2x, cs40l2x_waveform_load);
 err_rls_fw:
 	release_firmware(fw);
@@ -2374,12 +2374,12 @@ static int cs40l2x_dsp_load(struct cs40l2x_private *cs40l2x)
 			return ret;
 		}
 
-		request_firmware_nowait(THIS_MODULE, FW_ACTION_HOTPLUG,
+		request_firmware_nowait(THIS_MODULE, FW_ACTION_UEVENT,
 				CS40L2X_FW_NAME_A0, dev, GFP_KERNEL, cs40l2x,
 				cs40l2x_firmware_load);
 		return 0;
 	case CS40L2X_REVID_B1:
-		request_firmware_nowait(THIS_MODULE, FW_ACTION_HOTPLUG,
+		request_firmware_nowait(THIS_MODULE, FW_ACTION_UEVENT,
 				CS40L2X_FW_NAME_B1, dev, GFP_KERNEL, cs40l2x,
 				cs40l2x_firmware_load);
 		return 0;
