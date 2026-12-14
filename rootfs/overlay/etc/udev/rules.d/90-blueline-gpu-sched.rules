@@ -1,0 +1,7 @@
+# Allow Denial compositor (user in 'render' group) to drive Adreno 630
+# GPU interaction floor during touch/UI animations while staying lazy at 257MHz when idle.
+# Also reduce simple_ondemand polling_interval from 50ms (3 frames) to 16ms (1 frame @ 60Hz).
+SUBSYSTEM=="devfreq", KERNEL=="5000000.gpu", \
+  ATTR{polling_interval}="16", \
+  RUN+="/bin/chgrp render /sys/class/devfreq/5000000.gpu/min_freq", \
+  RUN+="/bin/chmod 0664 /sys/class/devfreq/5000000.gpu/min_freq"

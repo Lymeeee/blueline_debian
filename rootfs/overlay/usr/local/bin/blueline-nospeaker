@@ -1,0 +1,110 @@
+#!/usr/bin/env python3
+"""
+Pixel 3 (blueline) CS40L20 'nospeaker' PipeWire-to-Haptics bridge.
+Listens to the PipeWire virtual sink 'blueline_nospeaker.monitor' and drives
+the Cirrus Logic CS40L20 linear resonant actuator with real-time amplitude
+(dig_scale) and resonant frequency tracking (f0_stored) + continuous vibe.
+Completely silent when no audio is routed to the 'Pixel 3 Linear Motor' sink.
+"""
+import array
+import math
+import os
+import signal
+import subprocess
+import sys
+
+SYS_CS40 = "/sys/bus/i2c/devices/5-0043"
+SYS_LED = "/sys/class/leds/vibrator/brightness"
+SAMPLE_RATE = 16000
+FRAME_MS = 25
+FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000
+SILENCE_RMS = 350.0  # int16 RMS gate
+
+running = True
+
+def stop_handler(_sig, _frame):
+    global running
+    running = False
+
+def write_sysfs(path: str, val: str):
+    try:
+        with open(path, "w") as f:
+            f.write(val)
+    except OSError:
+        pass
+
+def hz_to_f0_q14(hz: float) -> int:
+    # CS40L20 f0_stored is in Q14 (Hz * 16384), clamped to safe LRA range 120..210 Hz
+    hz = max(120.0, min(210.0, hz))
+    return int(hz * 16384)
+
+def main():
+    signal.signal(signal.SIGINT, stop_handler)
+    signal.signal(signal.SIGTERM, stop_handler)
+
+    if not os.path.isdir(SYS_CS40):
+        print(f"CS40L20 sysfs not found at {SYS_CS40}", file=sys.stderr)
+        sys.exit(1)
+
+    # Select continuous vibe waveform (index 0)
+    write_sysfs(f"{SYS_CS40}/cp_trigger_index", "0")
+    write_sysfs(f"{SYS_CS40}/cp_trigger_duration", "50")
+
+    cmd = [
+        "pw-record",
+        "--target=blueline_nospeaker",
+        "--rate", str(SAMPLE_RATE),
+        "--channels", "1",
+        "--format", "s16",
+        "-P", "stream.capture.sink=true",
+        "-",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    vibrating = False
+    nbytes = FRAME_SAMPLES * 2
+
+    try:
+        while running:
+            raw = proc.stdout.read(nbytes)
+            if not raw or len(raw) < nbytes:
+                break
+            samples = array.array("h")
+            samples.frombytes(raw)
+            sq_sum = 0.0
+            zc = 0
+            prev = samples[0]
+            for s in samples:
+                sq_sum += s * s
+                if (prev < 0 <= s) or (prev >= 0 > s):
+                    zc += 1
+                prev = s
+            rms = math.sqrt(sq_sum / len(samples))
+
+            if rms < SILENCE_RMS:
+                if vibrating:
+                    write_sysfs(SYS_LED, "0")
+                    vibrating = False
+                continue
+
+            # Map RMS (350..16000) to CS40L20 dig_scale (0=max volume, 100=quiet)
+            norm = min(1.0, (rms - SILENCE_RMS) / 14000.0)
+            attenuation = int((1.0 - norm) * 60)
+            est_hz = (zc * SAMPLE_RATE) / (2.0 * len(samples))
+            # Fold musical pitch into the LRA's audible/tactile resonant band (125..205 Hz)
+            while est_hz > 205.0:
+                est_hz *= 0.5
+            while 0.0 < est_hz < 125.0:
+                est_hz *= 2.0
+
+            write_sysfs(f"{SYS_CS40}/dig_scale", str(attenuation))
+            if est_hz >= 120.0:
+                write_sysfs(f"{SYS_CS40}/f0_stored", str(hz_to_f0_q14(est_hz)))
+            write_sysfs(SYS_LED, "255")
+            vibrating = True
+    finally:
+        if vibrating:
+            write_sysfs(SYS_LED, "0")
+        proc.terminate()
+
+if __name__ == "__main__":
+    main()

@@ -3,7 +3,7 @@ Name=System Update
 Name[zh_CN]=系统更新
 Comment=Check and install Blueline Debian OTA updates
 Comment[zh_CN]=检查并安装 Blueline Debian OTA 更新
-Exec=/usr/local/bin/blueline-ota
+Exec=env GDK_BACKEND=x11 /usr/local/bin/blueline-ota
 Icon=software-update-available
 Terminal=false
 Type=Application

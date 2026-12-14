@@ -51,7 +51,7 @@ jobs:
           DESTDIR="${GITHUB_WORKSPACE}/out/tzfp-stage" ninja -C build install
           install -Dm644 data/tz-qsee-fingerprintd.service "${GITHUB_WORKSPACE}/out/tzfp-stage/usr/lib/systemd/system/tz-qsee-fingerprintd.service"
           install -Dm644 data/dbus-1/net.reactivated.Fprint.conf "${GITHUB_WORKSPACE}/out/tzfp-stage/usr/share/dbus-1/system.d/net.reactivated.Fprint.conf"
-          tar -C "${GITHUB_WORKSPACE}/out/tzfp-stage" -czf "${GITHUB_WORKSPACE}/out/tz-qsee-fingerprintd-blueline.tar.gz" .
+          tar --owner=0 --group=0 -C "${GITHUB_WORKSPACE}/out/tzfp-stage" -czf "${GITHUB_WORKSPACE}/out/tz-qsee-fingerprintd-blueline.tar.gz" .
           ls -lh "${GITHUB_WORKSPACE}/out/tz-qsee-fingerprintd-blueline.tar.gz"
 
       - name: Upload tz-qsee-fingerprintd tarball
