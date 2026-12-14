@@ -38,7 +38,15 @@ BASE_PKGS=(
   usbutils
   bluez
   iio-sensor-proxy
+  hexagonrpcd
+  upower
   geoclue-2.0
+  fprintd
+  libpam-fprintd
+  python3-gi
+  gir1.2-gtk-4.0
+  gir1.2-adw-1
+  pkexec
   libcamera-tools
   libcamera-ipa
   libspa-0.2-libcamera
@@ -293,6 +301,9 @@ systemctl enable rmtfs.service || true
 systemctl enable pd-mapper.service || true
 systemctl enable tqftpserv.service || true
 systemctl enable iio-sensor-proxy.service || true
+systemctl enable upower.service || true
+systemctl enable hexagonrpcd.service || true
+systemctl enable blueline-sched-tune.service || true
 if [ "${PROFILE}" = "denial" ]; then
   mkdir -p /etc/apt/keyrings
   curl -fsSL "https://packages.denialwm.org/denial-repo-key.asc" -o /etc/apt/keyrings/denial.asc

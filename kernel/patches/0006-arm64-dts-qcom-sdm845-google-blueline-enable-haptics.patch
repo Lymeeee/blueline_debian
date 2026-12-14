@@ -1,6 +1,14 @@
 --- a/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
 +++ b/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
-@@ -91,3 +91,42 @@
+@@ -3,6 +3,7 @@
+ /dts-v1/;
+ 
+ #include "sdm845-google-common.dtsi"
++#include "sdm845-wcd9340.dtsi"
+ 
+ / {
+ 	model = "Google Pixel 3";
+@@ -91,3 +92,83 @@
  &wifi {
  	qcom,calibration-variant = "Google_blueline";
  };
@@ -42,4 +50,46 @@
 +	memory-region = <&slpi_mem>;
 +
 +	status = "okay";
++};
++
++&wcd9340 {
++	reset-gpios = <&tlmm 64 GPIO_ACTIVE_HIGH>;
++	vdd-buck-supply = <&vreg_s4a_1p8>;
++	vdd-buck-sido-supply = <&vreg_s4a_1p8>;
++	vdd-tx-supply = <&vreg_s4a_1p8>;
++	vdd-rx-supply = <&vreg_s4a_1p8>;
++	vdd-io-supply = <&vreg_s4a_1p8>;
++};
++
++&q6asmdai {
++	dai@1 {
++		reg = <MSM_FRONTEND_DAI_MULTIMEDIA2>;
++	};
++};
++
++&sound {
++	audio-routing =
++		"DMIC0", "MIC BIAS1",
++		"DMIC3", "MIC BIAS3",
++		"DMIC4", "MIC BIAS4";
++
++	mm2-dai-link {
++		link-name = "MultiMedia2";
++		cpu {
++			sound-dai = <&q6asmdai MSM_FRONTEND_DAI_MULTIMEDIA2>;
++		};
++	};
++
++	slimcap-dai-link {
++		link-name = "SLIM Capture 1";
++		cpu {
++			sound-dai = <&q6afedai SLIMBUS_0_TX>;
++		};
++		platform {
++			sound-dai = <&q6routing>;
++		};
++		codec {
++			sound-dai = <&wcd9340 1>;
++		};
++	};
 +};

@@ -1,0 +1,2 @@
+# Start hexagonrpcd immediately when /dev/fastrpc-sdsp appears (before SLPI's 10s init timeout)
+SUBSYSTEM=="misc", KERNEL=="fastrpc-sdsp", TAG+="systemd", ENV{SYSTEMD_WANTS}="hexagonrpcd.service"

@@ -46,3 +46,6 @@ CONFIG_DEBUG_INFO_NONE=y
 # Allow loading out-of-tree modules (e.g. qcom_qseecom_mobile.ko) without lockdown rejection
 CONFIG_LOCK_DOWN_KERNEL_FORCE_NONE=y
 # CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY is not set
+
+# Enable early framebuffer console rotation (fbcon=rotate:3 for 270 deg landscape from boot)
+CONFIG_FRAMEBUFFER_CONSOLE_ROTATION=y

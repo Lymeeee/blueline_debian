@@ -1,0 +1,11 @@
+--- a/drivers/misc/fastrpc.c
++++ b/drivers/misc/fastrpc.c
+@@ -2529,7 +2529,7 @@ static int fastrpc_init_reserved_mem(struct fastrpc_channel_ctx *cctx,
+ 	 * is tied to the rpmsg channel instead of being controlled by
+ 	 * userspace.
+ 	 */
+-	if (domain_id == ADSP_DOMAIN_ID) {
++	if (domain_id == ADSP_DOMAIN_ID || domain_id == SDSP_DOMAIN_ID) {
+ 		cctx->remote_heap_addr = res.start;
+ 		cctx->remote_heap_size = resource_size(&res);
+ 	}
