@@ -1,6 +1,6 @@
 --- a/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
 +++ b/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
-@@ -91,3 +91,42 @@
+@@ -91,3 +91,48 @@
  &wifi {
  	qcom,calibration-variant = "Google_blueline";
  };
@@ -42,4 +42,10 @@
 +	memory-region = <&slpi_mem>;
 +
 +	status = "okay";
++
++	glink-edge {
++		fastrpc {
++			status = "disabled";
++		};
++	};
 +};

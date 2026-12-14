@@ -139,12 +139,15 @@ jobs:
           make -j"$(nproc)" qcom/sdm845-google-blueline.dtb
           make -j"$(nproc)" KBUILD_MODPOST_WARN=1 M="${GITHUB_WORKSPACE}/fingerprint/qcom-qseecom-mobile" modules
           make -j"$(nproc)" KBUILD_MODPOST_WARN=1 M="${GITHUB_WORKSPACE}/drivers/p9221-blueline" modules
+          make -j"$(nproc)" KBUILD_MODPOST_WARN=1 M="${GITHUB_WORKSPACE}/drivers/cs40l20-blueline" modules
 
           cp -v "${GITHUB_WORKSPACE}/fingerprint/qcom-qseecom-mobile/qcom_qseecom_mobile.ko" "${GITHUB_WORKSPACE}/out/fingerprint/"
           cp -v "${GITHUB_WORKSPACE}/drivers/p9221-blueline/p9221_blueline.ko" "${GITHUB_WORKSPACE}/out/fingerprint/"
+          cp -v "${GITHUB_WORKSPACE}/drivers/cs40l20-blueline/cs40l20_blueline.ko" "${GITHUB_WORKSPACE}/out/fingerprint/"
           cp -v arch/arm64/boot/dts/qcom/sdm845-google-blueline.dtb "${GITHUB_WORKSPACE}/out/fingerprint/"
           modinfo "${GITHUB_WORKSPACE}/out/fingerprint/qcom_qseecom_mobile.ko"
           modinfo "${GITHUB_WORKSPACE}/out/fingerprint/p9221_blueline.ko"
+          modinfo "${GITHUB_WORKSPACE}/out/fingerprint/cs40l20_blueline.ko"
 
       - name: Upload qcom_qseecom_mobile.ko, p9221_blueline.ko, and updated DTB
         uses: actions/upload-artifact@v4
