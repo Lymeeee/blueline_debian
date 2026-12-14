@@ -31,7 +31,7 @@ jobs:
           set -euo pipefail
           git clone --depth=1 https://codeberg.org/DylanVanAssche/libssc.git libssc
           cd libssc
-          meson setup build --prefix=/usr --libdir=lib/aarch64-linux-gnu -Dgtk_doc=false
+          meson setup build --prefix=/usr --libdir=lib/aarch64-linux-gnu
           ninja -C build
           ninja -C build install
           mkdir -p "${GITHUB_WORKSPACE}/out/stage"
@@ -43,7 +43,7 @@ jobs:
           git clone --depth=1 https://gitlab.freedesktop.org/hadess/iio-sensor-proxy.git iio-sensor-proxy
           cd iio-sensor-proxy
           meson setup build --prefix=/usr --libdir=lib/aarch64-linux-gnu \
-            -Dssc-support=enabled -Dgtk_doc=false -Dgeoclue-user=geoclue
+            -Dssc-support=enabled -Dgeoclue-user=geoclue
           ninja -C build
           DESTDIR="${GITHUB_WORKSPACE}/out/stage" ninja -C build install
           tar --owner=0 --group=0 -C "${GITHUB_WORKSPACE}/out/stage" -czf "${GITHUB_WORKSPACE}/out/ssc-sensors-blueline-arm64.tar.gz" .
