@@ -8,7 +8,7 @@
  
  / {
  	model = "Google Pixel 3";
-@@ -91,3 +92,84 @@
+@@ -91,3 +92,88 @@
  &wifi {
  	qcom,calibration-variant = "Google_blueline";
  };
@@ -92,4 +92,8 @@
 +			sound-dai = <&wcd9340 1>;
 +		};
 +	};
++};
++
++&framebuffer0 {
++	status = "disabled";
 +};
