@@ -62,7 +62,7 @@ jobs:
 
   build-kernel-qseecom:
     name: Build Full Kernel + qcom_qseecom_mobile (${{ inputs.kernel_tag || 'sdm845-7.3.7-r0' }})
-    if: ${{ inputs.full_kernel == 'true' }}
+    if: ${{ inputs.full_kernel != 'false' }}
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
