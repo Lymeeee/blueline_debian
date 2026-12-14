@@ -482,10 +482,8 @@ static int blueline_authorize_enrol(int qsee_fd)
 		g_warning("blueline_fpc: GET_ENROL_CHALLENGE failed (ret=%d ta=%d)", ret, ta_st);
 		return -EIO;
 	}
-	/* Challenge is uint64 at offset 12 (or 16 if 8-byte aligned) */
-	memcpy(&challenge, fbuf + 12, sizeof(challenge));
-	if (challenge == 0)
-		memcpy(&challenge, fbuf + 16, sizeof(challenge));
+	/* Challenge is 8-byte aligned uint64 at offset 16 (after 12-byte header + 4-byte pad) */
+	memcpy(&challenge, fbuf + 16, sizeof(challenge));
 	g_message("blueline_fpc: GET_ENROL_CHALLENGE=0x%016" G_GINT64_MODIFIER "x", challenge);
 
 	/* 2. Ask keymaster64 Gatekeeper to sign a 69-byte hw_auth_token_t for this challenge */
