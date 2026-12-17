@@ -13,14 +13,15 @@ diff --git a/drivers/power/supply/qcom_smbx.c b/drivers/power/supply/qcom_smbx.c
 index 107b55b..8baa124 100644
 --- a/drivers/power/supply/qcom_smbx.c
 +++ b/drivers/power/supply/qcom_smbx.c
-@@ -209,6 +209,11 @@
+@@ -209,6 +209,12 @@
  #define EN_LEGACY_CABLE_DETECTION_BIT			BIT(1)
  #define ALLOW_PD_DRING_UFP_TCCDB_BIT			BIT(0)
  
 +#define USBIN_ADAPTER_ALLOW_CFG				0x360
 +#define USBIN_ADAPTER_ALLOW_MASK			GENMASK(3, 0)
 +#define USBIN_ADAPTER_ALLOW_5V				0x0
-+#define USBIN_ADAPTER_ALLOW_5V_TO_9V			0x3
++#define USBIN_ADAPTER_ALLOW_9V				0x2
++#define USBIN_ADAPTER_ALLOW_5V_TO_9V			0x8
 +
  #define USBIN_OPTIONS_1_CFG				0x362
  #define CABLE_R_SEL_BIT					BIT(7)
@@ -120,7 +121,7 @@ diff --git a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port_gen1.c b/drivers/u
 index b4e3e49..cdc0d3f 100644
 --- a/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port_gen1.c
 +++ b/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port_gen1.c
-@@ -55,6 +55,20 @@
+@@ -55,6 +55,22 @@
  #define TYPEC_CFG_3_REG					0x5a
  #define  EN_TRYSINK_MODE				BIT(2)
  
@@ -129,7 +130,9 @@ index b4e3e49..cdc0d3f 100644
 +
 +#define USBIN_ADAPTER_ALLOW_CFG_REG			0x60
 +#define  USBIN_ADAPTER_ALLOW_MASK			GENMASK(3, 0)
-+#define  USBIN_ADAPTER_ALLOW_5V_TO_9V			0x3
++#define  USBIN_ADAPTER_ALLOW_5V				0x0
++#define  USBIN_ADAPTER_ALLOW_9V				0x2
++#define  USBIN_ADAPTER_ALLOW_5V_TO_9V			0x8
 +
 +#define USBIN_ICL_OPTIONS_REG				0x66
 +#define  USB51_MODE_BIT					BIT(1)
@@ -141,7 +144,7 @@ index b4e3e49..cdc0d3f 100644
  #define TYPEC_INTRPT_ENB_REG				0x67
  #define  VBUS_ERROR_INT_EN				BIT(5)
  #define  DEBOUNCE_DONE_INT_EN				BIT(3)
-@@ -198,6 +212,62 @@ out:
+@@ -198,6 +214,69 @@ out:
  	return ret;
  }
  
@@ -168,11 +171,18 @@ index b4e3e49..cdc0d3f 100644
 +
 +	clamped_ma = min_t(u32, max_ma, 3000);
 +
-+	if (mv > 5000) {
++	{
++		unsigned int allow_mv = USBIN_ADAPTER_ALLOW_5V;
++
++		if (mv >= 9000)
++			allow_mv = USBIN_ADAPTER_ALLOW_9V;
++		else if (mv > 5000)
++			allow_mv = USBIN_ADAPTER_ALLOW_5V_TO_9V;
++
 +		ret = regmap_update_bits(port->regmap,
 +					 port->base + USBIN_ADAPTER_ALLOW_CFG_REG,
 +					 USBIN_ADAPTER_ALLOW_MASK,
-+					 USBIN_ADAPTER_ALLOW_5V_TO_9V);
++					 allow_mv);
 +		if (ret)
 +			goto out;
 +	}
