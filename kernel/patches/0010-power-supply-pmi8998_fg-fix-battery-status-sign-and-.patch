@@ -1,0 +1,63 @@
+From: blueline_debian <blueline-ci@github-actions>
+Subject: [PATCH] power: supply: pmi8998_fg: fix battery status sign and init
+
+Fix three bugs in pmi8998_fg that caused qcom-battery to falsely report
+Charging while discharging on battery after boot:
+
+1. pmi8998_fg_get_current() already negates the raw PMIC current to match
+   the power_supply API (positive = charging, negative = discharging), but
+   the POWER_SUPPLY_PROP_STATUS fallback checked the opposite signs.
+2. pmi8998_fg_probe() never queried chip->chg_psy for the initial
+   POWER_SUPPLY_PROP_STATUS, leaving chip->status as UNKNOWN until the
+   first power_supply_changed() notification.
+3. pmi8998_fg_notifier_call() missed an else branch and overwrote
+   chip->status with propval.intval even when power_supply_get_property()
+   failed.
+---
+--- a/drivers/power/supply/pmi8998_fg.c
++++ b/drivers/power/supply/pmi8998_fg.c
+@@ -344,9 +344,14 @@
+ 				val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
+ 				break;
+ 			}
+-			if (temp < 0)
++			/*
++			 * pmi8998_fg_get_current() already follows the PSY
++			 * convention: positive when charging, negative when
++			 * discharging.
++			 */
++			if (temp > 0)
+ 				val->intval = POWER_SUPPLY_STATUS_CHARGING;
+-			else if (temp > 0)
++			else if (temp < 0)
+ 				val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+ 			else
+ 				val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+@@ -522,8 +527,8 @@
+ 						POWER_SUPPLY_PROP_STATUS, &propval);
+ 		if (ret)
+ 			chip->status = POWER_SUPPLY_STATUS_UNKNOWN;
+-
+-		chip->status = propval.intval;
++		else
++			chip->status = propval.intval;
+ 
+ 		power_supply_changed(chip->batt_psy);
+ 
+@@ -649,9 +654,16 @@
+ 	}
+ 
+ 	if (chip->chg_psy) {
++		union power_supply_propval propval;
++
+ 		INIT_DELAYED_WORK(&chip->status_changed_work,
+ 				  pmi8998_fg_status_changed_worker);
+ 
++		if (!power_supply_get_property(chip->chg_psy,
++					       POWER_SUPPLY_PROP_STATUS,
++					       &propval))
++			chip->status = propval.intval;
++
+ 		chip->nb.notifier_call = pmi8998_fg_notifier_call;
+ 		ret = power_supply_reg_notifier(&chip->nb);
+ 		if (ret) {
