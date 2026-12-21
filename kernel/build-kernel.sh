@@ -71,6 +71,14 @@ if [ -d "${ROOT_DIR}/fingerprint/qcom-qseecom-mobile" ]; then
   echo "==> Building qcom_qseecom_mobile.ko against kernel tree..."
   make -j"$(nproc)" "${MAKE_CC_ARGS[@]}" M="${ROOT_DIR}/fingerprint/qcom-qseecom-mobile" modules
 fi
+if [ -d "${ROOT_DIR}/drivers/p9221-blueline" ]; then
+  echo "==> Building p9221_blueline.ko against kernel tree..."
+  make -j"$(nproc)" "${MAKE_CC_ARGS[@]}" M="${ROOT_DIR}/drivers/p9221-blueline" modules
+fi
+if [ -d "${ROOT_DIR}/drivers/cs40l20-blueline" ]; then
+  echo "==> Building cs40l20_blueline.ko against kernel tree..."
+  make -j"$(nproc)" "${MAKE_CC_ARGS[@]}" M="${ROOT_DIR}/drivers/cs40l20-blueline" modules
+fi
 if command -v ccache >/dev/null 2>&1; then
   ccache -s || true
 fi
@@ -96,6 +104,16 @@ if [ -d "${ROOT_DIR}/fingerprint/qcom-qseecom-mobile" ]; then
     INSTALL_MOD_PATH="${PKG_DIR}/usr" \
     INSTALL_MOD_STRIP=1 modules_install
 fi
+if [ -d "${ROOT_DIR}/drivers/p9221-blueline" ]; then
+  make M="${ROOT_DIR}/drivers/p9221-blueline" \
+    INSTALL_MOD_PATH="${PKG_DIR}/usr" \
+    INSTALL_MOD_STRIP=1 modules_install
+fi
+if [ -d "${ROOT_DIR}/drivers/cs40l20-blueline" ]; then
+  make M="${ROOT_DIR}/drivers/cs40l20-blueline" \
+    INSTALL_MOD_PATH="${PKG_DIR}/usr" \
+    INSTALL_MOD_STRIP=1 modules_install
+fi
 
 # Remove dangling build/source symlinks pointing to CI build tree
 rm -f "${PKG_DIR}/usr/lib/modules/${KREL}/build" "${PKG_DIR}/usr/lib/modules/${KREL}/source"
@@ -115,6 +133,11 @@ EOF
 cat > "${PKG_DIR}/DEBIAN/postinst" <<EOF
 #!/bin/sh
 set -e
+for m in p9221_blueline cs40l20_blueline qcom_qseecom_mobile; do
+  if [ -f "/lib/modules/${KREL}/updates/\${m}.ko.zst" ] && [ -f "/lib/modules/${KREL}/updates/\${m}.ko" ]; then
+    rm -f "/lib/modules/${KREL}/updates/\${m}.ko"
+  fi
+done
 depmod -a "${KREL}" || true
 if command -v update-initramfs >/dev/null 2>&1; then
   update-initramfs -c -k "${KREL}" || update-initramfs -u -k "${KREL}"

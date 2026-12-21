@@ -62,7 +62,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: out/kernel
-          key: blueline-kernel-out-${{ env.KERNEL_TAG }}-${{ hashFiles('kernel/**', 'fingerprint/qcom-qseecom-mobile/**') }}
+          key: blueline-kernel-out-${{ env.KERNEL_TAG }}-${{ hashFiles('kernel/**', 'fingerprint/qcom-qseecom-mobile/**', 'drivers/**') }}
 
       - name: Cache kernel source tarball
         if: ${{ steps.kernel-out-cache.outputs.cache-hit != 'true' }}

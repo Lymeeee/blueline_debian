@@ -338,7 +338,12 @@ class PowerWindow(Gtk.ApplicationWindow):
             self.lbl_pd.set_text("未接入")
 
         if WIRELESS_DIR.is_dir() and read_int(WIRELESS_DIR / "online", 0):
-            self.lbl_wl.set_text("在线")
+            wl_v = read_int(WIRELESS_DIR / "voltage_now", 0) / 1_000_000.0
+            wl_a = read_int(WIRELESS_DIR / "current_now", 0) / 1_000_000.0
+            if wl_v > 0 or wl_a > 0:
+                self.lbl_wl.set_text(f"{wl_v:.1f}V / {wl_a:.2f}A")
+            else:
+                self.lbl_wl.set_text("在线")
         else:
             self.lbl_wl.set_text("离线")
 

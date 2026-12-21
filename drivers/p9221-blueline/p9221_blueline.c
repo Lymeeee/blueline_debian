@@ -1,17 +1,20 @@
-/* SPDX-License-Identifier: GPL-2.0-only */
+// SPDX-License-Identifier: GPL-2.0-only
 /*
  * Minimal mainline I2C power_supply driver for IDT/Renesas P9221-R Qi Wireless
  * Power Receiver on Google Pixel 3 (blueline).
  */
 
 #include <linux/delay.h>
+#include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
+#include <linux/workqueue.h>
 
 #define P9221_CHIP_ID_REG		0x00
 #define P9221_CHIP_ID			0x9220
@@ -22,12 +25,20 @@
 #define P9221R5_INT_CLEAR_REG		0x3A
 #define P9221R5_VOUT_SET_REG		0x3C
 #define P9221R5_ILIM_SET_REG		0x3D
+#define P9221R5_ILIM_SET_MAX		0x0E	/* 1.6A */
 #define P9221R5_VRECT_REG		0x40
 #define P9221R5_VOUT_REG		0x42
 #define P9221R5_IOUT_REG		0x44
 #define P9221R5_OP_FREQ_REG		0x48
 #define P9221R5_SYSTEM_MODE_REG		0x4C
 #define P9221R5_SYSTEM_MODE_EXTENDED	BIT(3)
+#define P9221_COM_REG			0x4E
+#define P9221_COM_CLEAR_INT_MASK	BIT(5)
+#define P9221_STAT_VRECT		BIT(6)
+
+#define P9221_COM_CHAN_RETRIES		5
+#define P9221_DC_ICL_BPP_UA		900000
+#define P9221_DC_ICL_EPP_UA		1100000
 
 struct p9221_dev {
 	struct i2c_client *client;
@@ -36,6 +47,8 @@ struct p9221_dev {
 	struct gpio_desc *det_gpio;
 	struct gpio_desc *qien_gpio;
 	struct gpio_desc *slct_gpio;
+	struct mutex cmd_lock;
+	struct delayed_work dcin_work;
 };
 
 static const struct regmap_config p9221_regmap_config = {
@@ -57,14 +70,88 @@ static int p9221_read16(struct p9221_dev *p, unsigned int reg, u16 *val)
 	return 0;
 }
 
+static int p9221_write16(struct p9221_dev *p, unsigned int reg, u16 val)
+{
+	u8 buf[2] = { val & 0xff, (val >> 8) & 0xff };
+
+	return regmap_bulk_write(p->regmap, reg, buf, 2);
+}
+
+static int p9221_set_cmd_reg(struct p9221_dev *p, u8 cmd)
+{
+	unsigned int cur_cmd = 0;
+	int retry, ret;
+
+	for (retry = 0; retry < P9221_COM_CHAN_RETRIES; retry++) {
+		ret = regmap_read(p->regmap, P9221_COM_REG, &cur_cmd);
+		if (!ret && cur_cmd == 0)
+			break;
+		msleep(25);
+	}
+
+	if (retry >= P9221_COM_CHAN_RETRIES)
+		return -EBUSY;
+
+	return regmap_write(p->regmap, P9221_COM_REG, cmd);
+}
+
+static int p9221_clear_interrupts(struct p9221_dev *p, u16 mask)
+{
+	int ret;
+
+	mutex_lock(&p->cmd_lock);
+	ret = p9221_write16(p, P9221R5_INT_CLEAR_REG, mask);
+	if (!ret)
+		ret = p9221_set_cmd_reg(p, P9221_COM_CLEAR_INT_MASK);
+	mutex_unlock(&p->cmd_lock);
+
+	return ret;
+}
+
 static bool p9221_is_online(struct p9221_dev *p)
 {
 	u16 chip_id = 0;
 
-	if (p->det_gpio && gpiod_get_value_cansleep(p->det_gpio) > 0)
-		return true;
 	return p9221_read16(p, P9221_CHIP_ID_REG, &chip_id) == 0 &&
 	       chip_id == P9221_CHIP_ID;
+}
+
+static void p9221_dcin_work(struct work_struct *work)
+{
+	struct p9221_dev *p = container_of(work, struct p9221_dev,
+					   dcin_work.work);
+	struct power_supply *chg_psy;
+	union power_supply_propval prop;
+	unsigned int mode = 0;
+	int icl_ua = P9221_DC_ICL_BPP_UA;
+
+	if (!p9221_is_online(p)) {
+		power_supply_changed(p->psy);
+		return;
+	}
+
+	regmap_write(p->regmap, P9221R5_ILIM_SET_REG, P9221R5_ILIM_SET_MAX);
+
+	if (!regmap_read(p->regmap, P9221R5_SYSTEM_MODE_REG, &mode) &&
+	    (mode & P9221R5_SYSTEM_MODE_EXTENDED))
+		icl_ua = P9221_DC_ICL_EPP_UA;
+
+	chg_psy = power_supply_get_by_name("pmi8998-charger");
+	if (chg_psy) {
+		if (!power_supply_get_property(chg_psy,
+					       POWER_SUPPLY_PROP_ONLINE,
+					       &prop) &&
+		    prop.intval == 0) {
+			prop.intval = icl_ua;
+			power_supply_set_property(chg_psy,
+						  POWER_SUPPLY_PROP_CURRENT_MAX,
+						  &prop);
+			power_supply_changed(chg_psy);
+		}
+		power_supply_put(chg_psy);
+	}
+
+	power_supply_changed(p->psy);
 }
 
 static enum power_supply_property p9221_props[] = {
@@ -129,6 +216,24 @@ static int p9221_get_property(struct power_supply *psy,
 static irqreturn_t p9221_irq_handler(int irq, void *data)
 {
 	struct p9221_dev *p = data;
+	u16 irq_src = 0;
+	int ret;
+
+	ret = p9221_read16(p, P9221_INT_REG, &irq_src);
+	if (ret) {
+		/* Pad lifted off or brownout; throttle level-triggered line */
+		msleep(20);
+		power_supply_changed(p->psy);
+		return IRQ_HANDLED;
+	}
+
+	if (irq_src) {
+		p9221_clear_interrupts(p, irq_src);
+		mod_delayed_work(system_wq, &p->dcin_work,
+				 msecs_to_jiffies(500));
+	} else {
+		msleep(10);
+	}
 
 	power_supply_changed(p->psy);
 	return IRQ_HANDLED;
@@ -147,6 +252,7 @@ static int p9221_probe(struct i2c_client *client)
 	struct power_supply_config psy_cfg = {};
 	struct p9221_dev *p;
 	u16 chip_id = 0;
+	u16 irq_src = 0;
 	int ret;
 
 	p = devm_kzalloc(&client->dev, sizeof(*p), GFP_KERNEL);
@@ -155,6 +261,7 @@ static int p9221_probe(struct i2c_client *client)
 
 	p->client = client;
 	i2c_set_clientdata(client, p);
+	mutex_init(&p->cmd_lock);
 
 	p->regmap = devm_regmap_init_i2c(client, &p9221_regmap_config);
 	if (IS_ERR(p->regmap))
@@ -180,6 +287,22 @@ static int p9221_probe(struct i2c_client *client)
 	if (IS_ERR(p->psy))
 		return PTR_ERR(p->psy);
 
+	ret = devm_delayed_work_autocancel(&client->dev, &p->dcin_work,
+					   p9221_dcin_work);
+	if (ret)
+		return ret;
+
+	if (p9221_read16(p, P9221_CHIP_ID_REG, &chip_id) == 0 &&
+	    chip_id == P9221_CHIP_ID) {
+		if (!p9221_read16(p, P9221_INT_REG, &irq_src) && irq_src)
+			p9221_clear_interrupts(p, irq_src);
+		mod_delayed_work(system_wq, &p->dcin_work,
+				 msecs_to_jiffies(500));
+		dev_info(&client->dev, "P9221 wireless charger online (chip_id=0x%04x)\n", chip_id);
+	} else {
+		dev_info(&client->dev, "P9221 wireless charger registered (standby until placed on pad)\n");
+	}
+
 	if (client->irq > 0) {
 		ret = devm_request_threaded_irq(&client->dev, client->irq, NULL,
 						p9221_irq_handler,
@@ -188,11 +311,6 @@ static int p9221_probe(struct i2c_client *client)
 		if (ret)
 			dev_warn(&client->dev, "failed to request irq %d: %d\n", client->irq, ret);
 	}
-
-	if (p9221_read16(p, P9221_CHIP_ID_REG, &chip_id) == 0)
-		dev_info(&client->dev, "P9221 wireless charger online (chip_id=0x%04x)\n", chip_id);
-	else
-		dev_info(&client->dev, "P9221 wireless charger registered (standby until placed on pad)\n");
 
 	return 0;
 }
