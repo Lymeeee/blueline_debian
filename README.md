@@ -13,7 +13,7 @@
 | **显示 & GPU** | ✅ 可用 | LG SW43408 OLED + Adreno 630；支持 DCI-P3 D65 EDID 与最高 1023 档 HBM 亮度。上游修复息屏恢复后已移除面板 LDO 的 `regulator-always-on`，`s2idle` 期间可正常关断 |
 | **触控** | ✅ 可用 | `stmfts5`；`s2idle` 唤醒后偶发失灵，目前通过 `blueline-resume.sh` 自动重载模块恢复 |
 | **USB-C & 充电** | ✅ 可用 | PMI8998 Type-C / PD PHY，支持 DRP、USB 3.0 5Gbps、9V/18W USB-PD 快充；已修复 `pmi8998_fg` 电量计电流正负号与初始化状态；附带 `blueline-power`（GTK3）控制旁路供电/禁充 |
-| **无线充电** | 🟡 已有驱动 | `i2c10` 上的 `p9221` 驱动已合入，按需自测 |
+| **无线充电** | ✅ 可用 | `i2c10` 上的 `p9221` 驱动与 PMI8998 `DCIN` 通路（补丁 `0015`）已打通并随内核自动打包；修复电平中断风暴与遗留 WiPower 模式锁死，支持 Qi BPP 5V/900mA 与 EPP 9V/1100mA、`dc-plugin` 状态上报及旁路供电联动（三星无线反充实测输入 5.0V/874mA ≈ 4.38W，净入电池 +2.87W，中断零风暴） |
 | **USB 网卡救急** | ✅ 可用 | 开机虚拟 USB NCM 网卡（手机端 `172.16.42.1/24`）；休眠时若未插线会由 `blueline-usb-sleep.sh` 自动解绑以便控制器挂起 |
 | **Wi-Fi** | ✅ 可用 | `ath10k_snoc` (WCN3990)。为避开和 MPSS 启动抢跑导致 XPU 报错，改为 `blueline-wifi-fix.service` 延迟加载。已知休眠断连时卸载 peer 密钥会超时 `-110`（拖慢进休眠约 3 秒，不影响收发和唤醒） |
 | **蜂窝 / 基带** | ✅ 可用 | Snapdragon X20；集成 `dmail` (phonewave, `qmap v5`)，已排序在 `blueline-wifi-fix.service` 之后避免拖崩 MPSS |
@@ -82,7 +82,7 @@ sudo mount -o ro /dev/disk/by-partlabel/modem_a /mnt/modem
 
 ## 目录速览
 
-* `kernel/`：内核构建脚本、`config-sdm845.aarch64`、`debian-blueline.fragment` 和 `patches/0001..0014`
+* `kernel/`：内核构建脚本、`config-sdm845.aarch64`、`debian-blueline.fragment` 和 `patches/0001..0015`
 * `rootfs/`：`build-rootfs.sh`、`pack-bootimg.sh`、`pack-overlay-deb.sh` 及 `overlay/`（systemd 服务、sleep 钩子、UCM2、OTA 与电源小工具）
 * `drivers/`：树外内核驱动（`cs40l20-blueline`、`p9221-blueline`）
 * `fingerprint/`：`qcom-qseecom-mobile` 内核模块与 `tz-qsee-fingerprintd` 守护进程
