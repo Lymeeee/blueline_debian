@@ -1,0 +1,79 @@
+From: Lyme <lyme@blueline>
+Subject: [PATCH] interconnect: qcom: sdm845: own ALC BCM to drop boot vote
+
+On Pixel 3 (blueline, SDM845), the bootloader leaves a non-zero vote on
+the ALC BCM (rpmh_read() of 0x50010 returns 0x2000000f). No Linux driver
+owns this BCM, so it is never cleared and the SoC never enters CX
+collapse or AOSS sleep (qcom_stats aosd and cxsd stay at 0).
+
+Based on Michael Auer's upstream RFC series
+(20261013202611.3070778-2/3-mick@yoxcu.de), add a consumerless alc node
+and bcm_alc (.enable_mask = GENMASK(3, 0)) on mem_noc so the provider
+owns ALC and drops the bootloader vote at sync_state.
+
+---
+ drivers/interconnect/qcom/sdm845.c             | 17 +++++++++++++++++
+ include/dt-bindings/interconnect/qcom,sdm845.h |  1 +
+ 2 files changed, 18 insertions(+)
+
+diff --git a/include/dt-bindings/interconnect/qcom,sdm845.h b/include/dt-bindings/interconnect/qcom,sdm845.h
+index 111111111111..222222222222 100644
+--- a/include/dt-bindings/interconnect/qcom,sdm845.h
++++ b/include/dt-bindings/interconnect/qcom,sdm845.h
+@@ -108,6 +108,7 @@
+ #define SLAVE_SERVICE_MEM_NOC		12
+ #define MASTER_LLCC			13
+ #define SLAVE_EBI1			14
++#define MASTER_ALC			15
+ 
+ #define MASTER_CNOC_MNOC_CFG		0
+ #define MASTER_CAMNOC_HF0		1
+diff --git a/drivers/interconnect/qcom/sdm845.c b/drivers/interconnect/qcom/sdm845.c
+index 111111111111..222222222222 100644
+--- a/drivers/interconnect/qcom/sdm845.c
++++ b/drivers/interconnect/qcom/sdm845.c
+@@ -1113,6 +1113,13 @@ static struct qcom_icc_node ebi = {
+ 	.buswidth = 4,
+ };
+ 
++/* No consumers, owns the ALC BCM so sync_state drops the boot vote */
++static struct qcom_icc_node alc = {
++	.name = "alc",
++	.channels = 1,
++	.buswidth = 1,
++};
++
+ static struct qcom_icc_node qhs_mdsp_ms_mpu_cfg = {
+ 	.name = "qhs_mdsp_ms_mpu_cfg",
+ 	.channels = 1,
+@@ -1249,6 +1256,14 @@ static struct qcom_icc_bcm bcm_acv = {
+ 	.nodes = { &ebi },
+ };
+ 
++static struct qcom_icc_bcm bcm_alc = {
++	.name = "ALC",
++	.enable_mask = GENMASK(3, 0),
++	.keepalive = false,
++	.num_nodes = 1,
++	.nodes = { &alc },
++};
++
+ static struct qcom_icc_bcm bcm_mc0 = {
+ 	.name = "MC0",
+ 	.keepalive = true,
+@@ -1646,6 +1661,7 @@ static struct qcom_icc_bcm bcm_mm1 = {
+ static struct qcom_icc_bcm * const mem_noc_bcms[] = {
+ 	&bcm_mc0,
+ 	&bcm_acv,
++	&bcm_alc,
+ 	&bcm_sh0,
+ 	&bcm_sh1,
+ 	&bcm_sh2,
+@@ -1669,6 +1685,7 @@ static struct qcom_icc_node * const mem_noc_nodes[] = {
+ 	[SLAVE_SERVICE_MEM_NOC] = &srvc_memnoc,
+ 	[MASTER_LLCC] = &llcc_mc,
+ 	[SLAVE_EBI1] = &ebi,
++	[MASTER_ALC] = &alc,
+ };
+ 
+ static const struct qcom_icc_desc sdm845_mem_noc = {
