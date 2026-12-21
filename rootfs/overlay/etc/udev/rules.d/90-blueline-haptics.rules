@@ -1,3 +1,3 @@
-# Allow unprivileged audio/user processes (e.g. blueline-nospeaker) to drive CS40L20 haptics
+# Allow unprivileged user processes to drive CS40L20 haptics
 SUBSYSTEM=="leds", KERNEL=="vibrator", RUN+="/bin/chmod 0666 /sys/class/leds/vibrator/brightness"
 SUBSYSTEM=="i2c", KERNEL=="5-0043", RUN+="/bin/chmod 0666 /sys/bus/i2c/devices/5-0043/cp_trigger_index /sys/bus/i2c/devices/5-0043/cp_dig_scale /sys/bus/i2c/devices/5-0043/dig_scale /sys/bus/i2c/devices/5-0043/f0_stored"
