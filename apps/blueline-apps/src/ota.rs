@@ -207,7 +207,16 @@ fn package_already_installed(pkg: &str, expected_ver: &str) -> bool {
         return false;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    text.trim() == format!("install ok installed\t{expected_ver}")
+    let Some((status, installed_ver)) = text.trim().split_once('\t') else {
+        return false;
+    };
+    if status != "install ok installed" {
+        return false;
+    }
+    Command::new("dpkg")
+        .args(["--compare-versions", installed_ver, "ge", expected_ver])
+        .status()
+        .is_ok_and(|s| s.success())
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {

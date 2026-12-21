@@ -58,7 +58,10 @@ def is_installed(pkg: str, ver: str) -> bool:
             stderr=subprocess.DEVNULL,
             text=True,
         ).strip()
-        return out == f"install ok installed\t{ver}"
+        parts = out.split("\t", 1)
+        if len(parts) != 2 or parts[0] != "install ok installed":
+            return False
+        return subprocess.call(["dpkg", "--compare-versions", parts[1], "ge", ver]) == 0
     except Exception:
         return False
 
