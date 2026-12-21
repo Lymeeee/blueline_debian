@@ -15,6 +15,7 @@ mkdir -p "${PKG_DIR}/DEBIAN" "${OUT_DIR}"
 
 cp -a "${SCRIPT_DIR}/overlay/." "${PKG_DIR}/"
 chmod 755 \
+  "${PKG_DIR}/usr/local/sbin/blueline-color-init.sh" \
   "${PKG_DIR}/usr/local/sbin/blueline-ota-apply" \
   "${PKG_DIR}/usr/local/sbin/blueline-usb-gadget.sh" \
   "${PKG_DIR}/usr/local/sbin/blueline-wifi-fix.sh" \
@@ -48,6 +49,7 @@ if [ -d /run/systemd/system ]; then
   systemctl enable blueline-camera-fix.service || true
   systemctl enable blueline-wifi-fix.service || true
 fi
+/usr/local/sbin/blueline-color-init.sh || true
 EOF
 chmod 755 "${PKG_DIR}/DEBIAN/postinst"
 

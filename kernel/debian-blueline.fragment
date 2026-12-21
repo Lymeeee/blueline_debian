@@ -47,7 +47,7 @@ CONFIG_DEBUG_INFO_NONE=y
 CONFIG_LOCK_DOWN_KERNEL_FORCE_NONE=y
 # CONFIG_LOCK_DOWN_KERNEL_FORCE_INTEGRITY is not set
 
-# Enable early framebuffer console rotation (fbcon=rotate:3 for 270 deg landscape from boot)
+# Keep framebuffer console rotation support available (default 0 deg portrait)
 # Disable simplefb so boot stays cleanly on bootloader splash until msm_dpu takes over
 CONFIG_FRAMEBUFFER_CONSOLE_ROTATION=y
 # CONFIG_FB_SIMPLE is not set

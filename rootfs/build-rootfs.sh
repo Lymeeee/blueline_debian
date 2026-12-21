@@ -185,6 +185,7 @@ mmdebstrap \
 
 echo "==> Applying overlay configuration..."
 cp -a "${SCRIPT_DIR}/overlay/." "${ROOTFS_DIR}/"
+chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-color-init.sh"
 chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-ota-apply"
 chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-usb-gadget.sh"
 chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-wifi-fix.sh"
@@ -343,6 +344,7 @@ DENIALEOF
   apt-get update
   apt-get install -y --no-install-recommends -o Dpkg::Options::="--force-confold" denial
   systemctl enable denial.service || true
+  /usr/local/sbin/blueline-color-init.sh || true
 elif [ "${PROFILE}" = "phosh" ]; then
   systemctl enable phosh.service || true
 fi

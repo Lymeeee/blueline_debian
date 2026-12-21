@@ -1,5 +1,5 @@
 diff --git a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
-index 42d0a52..15c549c 100644
+index 42d0a52..81d14e9 100644
 --- a/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
 +++ b/drivers/gpu/drm/msm/disp/dpu1/dpu_crtc.c
 @@ -11,6 +11,9 @@
@@ -12,7 +12,7 @@ index 42d0a52..15c549c 100644
  
  #include <drm/drm_atomic.h>
  #include <drm/drm_blend.h>
-@@ -844,6 +847,143 @@ static void _dpu_crtc_get_gc_lut(struct drm_crtc_state *state,
+@@ -844,6 +847,154 @@ static void _dpu_crtc_get_gc_lut(struct drm_crtc_state *state,
  	gc_lut->flags = 0;
  }
  
@@ -82,6 +82,17 @@ index 42d0a52..15c549c 100644
 +	1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023,
 +	1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023, 1023,
 +};
++
++static bool _dpu_crtc_state_has_dsi(struct drm_crtc_state *state)
++{
++	struct drm_encoder *drm_enc;
++
++	drm_for_each_encoder_mask(drm_enc, state->crtc->dev, state->encoder_mask) {
++		if (drm_enc->encoder_type == DRM_MODE_ENCODER_DSI)
++			return true;
++	}
++	return false;
++}
 +
 +static bool _dpu_crtc_is_dsi_pq_hdr(struct drm_crtc *crtc)
 +{
@@ -156,13 +167,14 @@ index 42d0a52..15c549c 100644
  static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
  {
  	struct drm_crtc_state *state = crtc->state;
-@@ -853,12 +993,23 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
+@@ -853,12 +1004,25 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
  	struct dpu_hw_gc_lut *gc_lut;
  	struct dpu_hw_ctl *ctl;
  	struct dpu_hw_dspp *dspp;
 +	static bool last_dsi_pq_hdr;
-+	bool dsi_pq_hdr = _dpu_crtc_is_dsi_pq_hdr(crtc);
-+	bool hdr_changed = (dsi_pq_hdr != last_dsi_pq_hdr);
++	bool has_dsi = _dpu_crtc_state_has_dsi(state);
++	bool dsi_pq_hdr = has_dsi && _dpu_crtc_is_dsi_pq_hdr(crtc);
++	bool hdr_changed = has_dsi && (dsi_pq_hdr != last_dsi_pq_hdr);
  	int i;
  
  
@@ -170,7 +182,8 @@ index 42d0a52..15c549c 100644
 +	if (!state->color_mgmt_changed && !drm_atomic_crtc_needs_modeset(state) && !hdr_changed)
  		return;
  
-+	last_dsi_pq_hdr = dsi_pq_hdr;
++	if (has_dsi)
++		last_dsi_pq_hdr = dsi_pq_hdr;
 +#if IS_REACHABLE(CONFIG_BACKLIGHT_CLASS_DEVICE)
 +	if (hdr_changed) {
 +		atomic_set(&dpu_dsi_hdr_target, dsi_pq_hdr ? 1 : 0);
@@ -181,7 +194,7 @@ index 42d0a52..15c549c 100644
  	for (i = 0; i < cstate->num_mixers; i++) {
  		ctl = mixer[i].lm_ctl;
  		dspp = mixer[i].hw_dspp;
-@@ -880,13 +1031,16 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
+@@ -880,13 +1044,16 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
  		}
  
  		if (dspp->ops.setup_gc) {
@@ -200,13 +213,13 @@ index 42d0a52..15c549c 100644
  				dspp->ops.setup_gc(dspp, gc_lut);
  				kfree(gc_lut);
  			}
-@@ -1423,7 +1577,8 @@ static struct msm_display_topology dpu_crtc_get_topology(
+@@ -1423,7 +1590,8 @@ static struct msm_display_topology dpu_crtc_get_topology(
  	else
  		topology.num_lm = 1;
  
 -	if (crtc_state->ctm || crtc_state->gamma_lut)
 +	if (crtc_state->ctm || crtc_state->gamma_lut ||
-+	    _dpu_crtc_is_dsi_pq_hdr(crtc_state->crtc))
++	    _dpu_crtc_state_has_dsi(crtc_state))
  		topology.num_dspp = topology.num_lm;
  
  	return topology;
@@ -246,7 +259,7 @@ index 959daa8..68db833 100644
  }
  
 diff --git a/drivers/gpu/drm/panel/panel-lg-sw43408.c b/drivers/gpu/drm/panel/panel-lg-sw43408.c
-index 3bff955..1670f6f 100644
+index 3bff955..12fbcac 100644
 --- a/drivers/gpu/drm/panel/panel-lg-sw43408.c
 +++ b/drivers/gpu/drm/panel/panel-lg-sw43408.c
 @@ -15,6 +15,7 @@
@@ -263,13 +276,13 @@ index 3bff955..1670f6f 100644
  
 +static const u8 sw43408_hdr_edid[256] = {
 +	0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x1d, 0xef, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00,
-+	0x01, 0x1c, 0x01, 0x04, 0xb0, 0x06, 0x0c, 0x78, 0x02, 0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26,
++	0x01, 0x1c, 0x01, 0x04, 0xb0, 0x06, 0x0c, 0x78, 0x02, 0x0f, 0x91, 0xae, 0x52, 0x43, 0xb0, 0x26,
 +	0x0f, 0x50, 0x54, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 +	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xd0, 0x3b, 0x38, 0x50, 0x40, 0x70, 0x2c, 0x80, 0x14, 0x28,
 +	0x44, 0x04, 0x3e, 0x7c, 0x00, 0x00, 0x00, 0x1e, 0x00, 0x00, 0x00, 0xfc, 0x00, 0x50, 0x69, 0x78,
 +	0x65, 0x6c, 0x20, 0x33, 0x20, 0x4f, 0x4c, 0x45, 0x44, 0x0a, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00,
 +	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10,
-+	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x59,
++	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x21,
 +	0x02, 0x03, 0x0f, 0x00, 0xe3, 0x05, 0xc0, 0x00, 0xe6, 0x06, 0x05, 0x01, 0x75, 0x60, 0x01, 0x00,
 +	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 +	0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
