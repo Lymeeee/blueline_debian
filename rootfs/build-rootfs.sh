@@ -12,6 +12,8 @@ IMAGE_SIZE_MB="${IMAGE_SIZE_MB:-4096}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 KERNEL_OUT_DIR="${KERNEL_OUT_DIR:-${ROOT_DIR}/out/kernel}"
+APPS_OUT_DIR="${APPS_OUT_DIR:-${ROOT_DIR}/out/denial-apps}"
+DROIDLOOM_OUT_DIR="${DROIDLOOM_OUT_DIR:-${ROOT_DIR}/out/droidloom}"
 WORK_DIR="${WORK_DIR:-${ROOT_DIR}/work/rootfs-${PROFILE}}"
 OUT_DIR="${OUT_DIR:-${ROOT_DIR}/out/images}"
 
@@ -69,6 +71,11 @@ BASE_PKGS=(
   erofs-utils
   dosfstools
   zram-tools
+  zstd
+  nftables
+  iptables
+  adb
+  fonts-noto-color-emoji
   alsa-utils
   alsa-ucm-conf
   qrtr-tools
@@ -86,12 +93,15 @@ case "${PROFILE}" in
     IMAGE_SIZE_MB="${IMAGE_SIZE_MB:-2048}"
     ;;
   denial)
+    IMAGE_SIZE_MB="${IMAGE_SIZE_MB:-8192}"
     PROFILE_PKGS=(
       kitty
       thunar
       gvfs
       firefox-esr
+      pipewire
       pipewire-audio
+      wireplumber
       mesa-vulkan-drivers
       xdg-desktop-portal
       xdg-desktop-portal-gtk
@@ -173,7 +183,6 @@ mmdebstrap \
 
 echo "==> Applying overlay configuration..."
 cp -a "${SCRIPT_DIR}/overlay/." "${ROOTFS_DIR}/"
-chmod +x "${ROOTFS_DIR}/usr/local/bin/blueline-ota"
 chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-ota-apply"
 chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-usb-gadget.sh"
 chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-wifi-fix.sh"
@@ -340,6 +349,30 @@ fi
 apt-get clean
 rm -rf /var/lib/apt/lists/*
 EOF
+
+# Install prebuilt blueline-denial-apps and droidloom .deb packages (when present)
+if [ "${PROFILE}" = "denial" ]; then
+  EXTRA_DEBS=()
+  for d in "${APPS_OUT_DIR}"/blueline-denial-apps_*.deb; do
+    if [ -f "${d}" ]; then
+      cp -v "${d}" "${ROOTFS_DIR}/tmp/"
+      EXTRA_DEBS+=("/tmp/$(basename "${d}")")
+    fi
+  done
+  for name in droidloom-base droidloom-image droidloom-runtime; do
+    for d in "${DROIDLOOM_OUT_DIR}"/${name}_*.deb; do
+      if [ -f "${d}" ]; then
+        cp -v "${d}" "${ROOTFS_DIR}/tmp/"
+        EXTRA_DEBS+=("/tmp/$(basename "${d}")")
+      fi
+    done
+  done
+  if [ "${#EXTRA_DEBS[@]}" -gt 0 ]; then
+    echo "==> Installing bundled Denial apps & Droidloom .deb(s)..."
+    chroot "${ROOTFS_DIR}" /bin/bash -c "DEBIAN_FRONTEND=noninteractive dpkg -i ${EXTRA_DEBS[*]} || (apt-get update && apt-get install -f -y --no-install-recommends)"
+    rm -f "${ROOTFS_DIR}"/tmp/*.deb
+  fi
+fi
 
 cleanup_mounts
 trap - EXIT

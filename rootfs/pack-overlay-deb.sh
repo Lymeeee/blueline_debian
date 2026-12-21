@@ -15,7 +15,6 @@ mkdir -p "${PKG_DIR}/DEBIAN" "${OUT_DIR}"
 
 cp -a "${SCRIPT_DIR}/overlay/." "${PKG_DIR}/"
 chmod 755 \
-  "${PKG_DIR}/usr/local/bin/blueline-ota" \
   "${PKG_DIR}/usr/local/sbin/blueline-ota-apply" \
   "${PKG_DIR}/usr/local/sbin/blueline-usb-gadget.sh" \
   "${PKG_DIR}/usr/local/sbin/blueline-wifi-fix.sh" \
@@ -35,9 +34,9 @@ Section: admin
 Priority: optional
 Architecture: arm64
 Maintainer: blueline-ci <blueline-ci@github-actions>
-Description: Pixel 3 (blueline) Debian overlay configs, services, UCM2, and OTA app
+Description: Pixel 3 (blueline) Debian overlay configs, services, UCM2, and OTA helper
  Systemd bringup services, ALSA UCM2 profiles, modprobe rules, and the
- GTK4/libadwaita Blueline OTA updater.
+ Blueline OTA apply helper.
 EOF
 
 cat > "${PKG_DIR}/DEBIAN/postinst" <<'EOF'

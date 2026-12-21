@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Privileged OTA installer invoked via pkexec by blueline-ota.
-# Verifies SHA256 + ANDROID! boot magic, installs .deb packages, and flashes
-# boot.img directly to the currently active boot slot.
+# Verifies SHA256 + ANDROID! boot magic, installs .deb packages (including
+# optional extra_debs with version skipping), and flashes boot.img directly
+# to the currently active boot slot.
 set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
@@ -42,13 +43,24 @@ if [ ! -b "${BOOT_DEV}" ]; then
   exit 1
 fi
 
-# Parse manifest, re-verify SHA256 of all files, and check ANDROID! magic on boot.img
-eval "$(python3 - "${MANIFEST}" "${DL_DIR}" "${BOOT_DEV}" <<'PYEOF'
-import hashlib, json, os, shlex, sys
+# Parse manifest, skip already-installed extra_debs, re-verify SHA256, check ANDROID! magic
+eval "$(python3 - "${MANIFEST}" "${DL_DIR}" <<'PYEOF'
+import hashlib, json, os, shlex, subprocess, sys
 from pathlib import Path
 
-manifest_path, dl_dir, boot_dev = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
+manifest_path, dl_dir = Path(sys.argv[1]), Path(sys.argv[2])
 manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+def is_installed(pkg: str, ver: str) -> bool:
+    try:
+        out = subprocess.check_output(
+            ["dpkg-query", "-W", "-f=${Status}\t${Version}", pkg],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        return out == f"install ok installed\t{ver}"
+    except Exception:
+        return False
 
 def check_item(item):
     fname = os.path.basename(item["filename"])
@@ -76,17 +88,46 @@ if manifest.get("boot"):
     if size < 4 * 1024 * 1024 or size > 64 * 1024 * 1024:
         raise SystemExit(f"ERROR: unexpected boot.img size: {size} bytes")
 
-deb_files = [check_item(d) for d in manifest.get("debs", [])]
+deb_files = []
+apt_deps = []
+for d in list(manifest.get("debs", [])) + list(manifest.get("extra_debs", [])):
+    pkg = d.get("package")
+    pver = d.get("pkg_version")
+    if pkg and pver and is_installed(pkg, pver):
+        continue
+    deb_files.append(check_item(d))
+    for dep in d.get("apt_depends", []):
+        if dep not in apt_deps:
+            apt_deps.append(dep)
 
 print(f"BOOT_FILE={shlex.quote(boot_file)}")
 print("DEB_FILES=(" + " ".join(shlex.quote(d) for d in deb_files) + ")")
+print("APT_DEPS=(" + " ".join(shlex.quote(a) for a in apt_deps) + ")")
 PYEOF
 )"
+
+# 0. Pre-install any missing apt dependencies (best effort if online)
+if [ "${#APT_DEPS[@]}" -gt 0 ]; then
+  MISSING_APT=()
+  for pkg in "${APT_DEPS[@]}"; do
+    if ! dpkg-query -W -f='${Status}' "${pkg}" 2>/dev/null | grep -q "install ok installed"; then
+      MISSING_APT+=("${pkg}")
+    fi
+  done
+  if [ "${#MISSING_APT[@]}" -gt 0 ]; then
+    echo "==> Installing missing apt deps: ${MISSING_APT[*]}..."
+    DEBIAN_FRONTEND=noninteractive apt-get update || true
+    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${MISSING_APT[@]}" || true
+  fi
+fi
 
 # 1. Install .deb packages first (if dpkg fails, boot partition stays untouched)
 if [ "${#DEB_FILES[@]}" -gt 0 ]; then
   echo "==> Installing ${#DEB_FILES[@]} .deb package(s)..."
-  DEBIAN_FRONTEND=noninteractive dpkg -i "${DEB_FILES[@]}"
+  if ! DEBIAN_FRONTEND=noninteractive dpkg -i "${DEB_FILES[@]}"; then
+    echo "==> Resolving dependencies with apt-get -f..."
+    DEBIAN_FRONTEND=noninteractive apt-get install -f -y --no-install-recommends
+  fi
 fi
 
 # 2. Flash boot.img to active boot slot
@@ -99,17 +140,16 @@ fi
 python3 - "${MANIFEST}" <<'PYEOF'
 import json, sys
 from pathlib import Path
-
 m = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-out = {
-    "version": m.get("version", "unknown"),
+meta = {
+    "version": m.get("version", ""),
     "commit": m.get("commit", ""),
     "kernel_tag": m.get("kernel_tag", ""),
     "profile": m.get("profile", ""),
     "published_at": m.get("published_at", ""),
 }
-Path("/etc/blueline-ota-version").write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+Path("/etc/blueline-ota-version").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
 PYEOF
 
 sync
-echo "==> OTA update applied successfully."
+echo "==> OTA applied successfully."

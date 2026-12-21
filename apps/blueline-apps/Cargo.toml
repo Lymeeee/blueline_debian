@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "blueline-apps"
+version = "0.1.0"
+edition = "2024"
+resolver = "3"
+license = "GPL-3.0-or-later"
+publish = false
+
+[profile.release]
+lto = "thin"
+strip = true
+codegen-units = 1
+
+[dependencies]
+denial-look = { path = "../../work/denial-src/denial-apps/libraries/denial-look" }
+denial-look-gpui = { path = "../../work/denial-src/denial-apps/libraries/denial-look-gpui" }
+gpui = { path = "../../work/denial-src/gpui/crates/gpui" }
+gpui_platform = { path = "../../work/denial-src/gpui/crates/gpui_platform", features = ["wayland"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
