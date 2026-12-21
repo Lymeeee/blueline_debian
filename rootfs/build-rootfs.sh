@@ -7,7 +7,7 @@ HOSTNAME_VAL="${HOSTNAME_VAL:-blueline}"
 DEFAULT_USER="${DEFAULT_USER:-debian}"
 DEFAULT_PASS="${DEFAULT_PASS:-debian}"
 DEBIAN_MIRROR="${DEBIAN_MIRROR:-http://deb.debian.org/debian}"
-IMAGE_SIZE_MB="${IMAGE_SIZE_MB:-4096}"
+IMAGE_SIZE_MB="${IMAGE_SIZE_MB:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -168,6 +168,8 @@ case "${PROFILE}" in
     exit 1
     ;;
 esac
+
+IMAGE_SIZE_MB="${IMAGE_SIZE_MB:-4096}"
 
 INCLUDE_LIST="$(IFS=,; echo "${BASE_PKGS[*]}${PROFILE_PKGS:+,${PROFILE_PKGS[*]}}")"
 
