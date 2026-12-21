@@ -54,3 +54,6 @@ CONFIG_FRAMEBUFFER_CONSOLE_ROTATION=y
 
 # Expose /sys/power/pm_debug_messages and /sys/power/pm_print_times for s2idle diagnostics
 CONFIG_PM_DEBUG=y
+
+# Bind 793000.rng (qcom,prng-ee) so gcc isn't held unsynced by it and provide HW entropy
+CONFIG_HW_RANDOM_QCOM=y

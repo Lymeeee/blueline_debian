@@ -57,15 +57,40 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Restore cached kernel output (skip compile when kernel unchanged)
+        id: kernel-out-cache
+        uses: actions/cache@v4
+        with:
+          path: out/kernel
+          key: blueline-kernel-out-${{ env.KERNEL_TAG }}-${{ hashFiles('kernel/**', 'fingerprint/qcom-qseecom-mobile/**') }}
+
+      - name: Cache kernel source tarball
+        if: ${{ steps.kernel-out-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: work/kernel/linux-${{ env.KERNEL_TAG }}.tar.gz
+          key: blueline-kernel-src-${{ env.KERNEL_TAG }}
+
+      - name: Cache ccache for clang kernel builds
+        if: ${{ steps.kernel-out-cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: blueline-ccache-${{ env.KERNEL_TAG }}-${{ github.run_id }}
+          restore-keys: |
+            blueline-ccache-${{ env.KERNEL_TAG }}-
+
       - name: Install kernel build dependencies
+        if: ${{ steps.kernel-out-cache.outputs.cache-hit != 'true' }}
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential clang lld llvm patch \
+            build-essential clang lld llvm patch ccache \
             bc bison flex libssl-dev libelf-dev libdw-dev pahole \
             cpio xz-utils zstd dpkg-dev debhelper rsync kmod curl ca-certificates
 
       - name: Build kernel Image.gz, blueline DTB, and .deb packages
+        if: ${{ steps.kernel-out-cache.outputs.cache-hit != 'true' }}
         env:
           KERNEL_TAG: ${{ env.KERNEL_TAG }}
         run: |

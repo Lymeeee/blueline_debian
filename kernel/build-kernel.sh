@@ -57,10 +57,22 @@ make olddefconfig
 grep -E 'CONFIG_DEBUG_INFO' .config || true
 
 echo "==> Building Image.gz, modules, and blueline DTB in parallel..."
-make -j"$(nproc)" Image.gz modules qcom/sdm845-google-blueline.dtb
+MAKE_CC_ARGS=()
+if command -v ccache >/dev/null 2>&1; then
+  MAKE_CC_ARGS=(CC="ccache clang")
+  export CCACHE_COMPRESS=1
+  export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-2G}"
+  export CCACHE_SLOPPINESS="file_macro,locale,time_macros"
+  export CCACHE_BASEDIR="${ROOT_DIR}"
+  ccache -z || true
+fi
+make -j"$(nproc)" "${MAKE_CC_ARGS[@]}" Image.gz modules qcom/sdm845-google-blueline.dtb
 if [ -d "${ROOT_DIR}/fingerprint/qcom-qseecom-mobile" ]; then
   echo "==> Building qcom_qseecom_mobile.ko against kernel tree..."
-  make -j"$(nproc)" M="${ROOT_DIR}/fingerprint/qcom-qseecom-mobile" modules
+  make -j"$(nproc)" "${MAKE_CC_ARGS[@]}" M="${ROOT_DIR}/fingerprint/qcom-qseecom-mobile" modules
+fi
+if command -v ccache >/dev/null 2>&1; then
+  ccache -s || true
 fi
 
 KREL="$(cat include/config/kernel.release)"

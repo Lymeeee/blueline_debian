@@ -10,6 +10,7 @@ Environment=LANG=en_US.UTF-8
 Environment=XDG_SESSION_TYPE=wayland
 Environment=XDG_CURRENT_DESKTOP=Denial
 Environment=XDG_SESSION_DESKTOP=denial
+Environment=DENIAL_SHELL_PROFILE=mobile
 ExecStart=/usr/bin/denial-session
 ExecStartPost=+/usr/bin/chvt 7
 User=debian
