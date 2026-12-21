@@ -9,8 +9,8 @@ that do not appear in the suspend trace window.
 ---
  drivers/soc/qcom/rpmh-internal.h |  1 +
  drivers/soc/qcom/rpmh-rsc.c      |  1 +
- drivers/soc/qcom/rpmh.c          | 98 ++++++++++++++++++++++++++++++++
- 3 files changed, 100 insertions(+)
+ drivers/soc/qcom/rpmh.c          | 123 ++++++++++++++++++++++++++++++++
+ 3 files changed, 125 insertions(+)
 
 diff --git a/drivers/soc/qcom/rpmh-internal.h b/drivers/soc/qcom/rpmh-internal.h
 index 111111111111..222222222222 100644
@@ -58,7 +58,7 @@ index 111111111111..222222222222 100644
  #include <linux/slab.h>
  #include <linux/spinlock.h>
  #include <linux/types.h>
-@@ -539,3 +543,97 @@ void rpmh_invalidate(const struct device *dev)
+@@ -539,3 +543,122 @@ void rpmh_invalidate(const struct device *dev)
  	spin_unlock_irqrestore(&ctrlr->cache_lock, flags);
  }
  EXPORT_SYMBOL_GPL(rpmh_invalidate);
