@@ -6,7 +6,7 @@ use denial_look::{Look, PRESSED_FILL, SettingsWatch};
 use denial_look_gpui::{Icon, color, control_fill, control_radius, island, solid};
 use gpui::{
     AnyElement, AsyncApp, ClickEvent, Context, FocusHandle, Focusable, Font, FontWeight,
-    ScrollHandle, WeakEntity, Window, prelude::*, px,
+    ScrollHandle, WeakEntity, Window, div, prelude::*, px,
 };
 
 use crate::ui::{
@@ -313,7 +313,6 @@ impl Focusable for PowerView {
 
 impl Render for PowerView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let look = self.look.clone();
         let m = &self.metrics;
 
         let cap_text = if m.capacity >= 0 {
@@ -323,7 +322,7 @@ impl Render for PowerView {
         };
         let power_text = format!("{:+.2} W", m.power_w);
 
-        let overview_island = island(&look)
+        let overview_island = island(&self.look)
             .flex()
             .flex_col()
             .child(
@@ -333,7 +332,7 @@ impl Render for PowerView {
                     .gap(px(ROW_GAP))
                     .px(px(ROW_PAD))
                     .py(px(14.))
-                    .child(icon_tile(&look, Icon::Battery))
+                    .child(icon_tile(&self.look, Icon::Battery))
                     .child(
                         div()
                             .flex_1()
@@ -350,7 +349,7 @@ impl Render for PowerView {
                             .child(
                                 div()
                                     .text_size(px(13.))
-                                    .text_color(solid(look.palette.secondary))
+                                    .text_color(solid(self.look.palette.secondary))
                                     .child(status_label(&m.status)),
                             ),
                     )
@@ -359,22 +358,22 @@ impl Render for PowerView {
                             .flex_none()
                             .text_size(px(16.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(solid(look.palette.foreground))
+                            .text_color(solid(self.look.palette.foreground))
                             .child(power_text),
                     ),
             )
-            .child(separator(&look, ROW_PAD))
-            .child(info_row(&look, "电池电压", format!("{:.3} V", m.voltage_v)))
-            .child(separator(&look, ROW_PAD))
-            .child(info_row(&look, "电池电流", format!("{:+.0} mA", m.current_ma)))
-            .child(separator(&look, ROW_PAD))
-            .child(info_row(&look, "电池温度", format!("{:.1} °C", m.temp_c)))
-            .child(separator(&look, ROW_PAD))
-            .child(info_row(&look, "USB-PD 输入", m.pd_text.clone()))
-            .child(separator(&look, ROW_PAD))
-            .child(info_row(&look, "无线充电", m.wireless_text.clone()));
+            .child(separator(&self.look, ROW_PAD))
+            .child(info_row(&self.look, "电池电压", format!("{:.3} V", m.voltage_v)))
+            .child(separator(&self.look, ROW_PAD))
+            .child(info_row(&self.look, "电池电流", format!("{:+.0} mA", m.current_ma)))
+            .child(separator(&self.look, ROW_PAD))
+            .child(info_row(&self.look, "电池温度", format!("{:.1} °C", m.temp_c)))
+            .child(separator(&self.look, ROW_PAD))
+            .child(info_row(&self.look, "USB-PD 输入", m.pd_text.clone()))
+            .child(separator(&self.look, ROW_PAD))
+            .child(info_row(&self.look, "无线充电", m.wireless_text.clone()));
 
-        let mode_island = island(&look)
+        let mode_island = island(&self.look)
             .flex()
             .flex_col()
             .child(self.mode_row(
@@ -386,7 +385,7 @@ impl Render for PowerView {
                 false,
                 cx,
             ))
-            .child(separator(&look, ROW_PAD + 22.0 + ROW_GAP))
+            .child(separator(&self.look, ROW_PAD + 22.0 + ROW_GAP))
             .child(self.mode_row(
                 "mode-bypass",
                 "inhibit-charge",
@@ -396,7 +395,7 @@ impl Render for PowerView {
                 false,
                 cx,
             ))
-            .child(separator(&look, ROW_PAD + 22.0 + ROW_GAP))
+            .child(separator(&self.look, ROW_PAD + 22.0 + ROW_GAP))
             .child(self.mode_row(
                 "mode-discharge",
                 "force-discharge",
@@ -412,12 +411,12 @@ impl Render for PowerView {
             .flex()
             .p(px(3.))
             .gap(px(3.))
-            .rounded(control_radius(&look))
-            .bg(control_fill(&look))
+            .rounded(control_radius(&self.look))
+            .bg(control_fill(&self.look))
             .children(cap_options.iter().map(|&(pct, label)| {
                 let selected = self.limit_pct == pct;
                 segmented_option(
-                    &look,
+                    &self.look,
                     format!("cap-{pct}"),
                     label,
                     selected,
@@ -435,7 +434,7 @@ impl Render for PowerView {
                 )
             }));
 
-        let cap_island = island(&look)
+        let cap_island = island(&self.look)
             .flex()
             .flex_col()
             .gap(px(10.))
@@ -445,7 +444,7 @@ impl Render for PowerView {
             .child(
                 div()
                     .text_size(px(13.))
-                    .text_color(solid(look.palette.secondary))
+                    .text_color(solid(self.look.palette.secondary))
                     .child("达到上限自动切换旁路供电，回落 5% 后恢复充电；仅在本窗口运行时生效。"),
             );
 
@@ -453,19 +452,19 @@ impl Render for PowerView {
 
         let body: Vec<AnyElement> = vec![
             overview_island.into_any_element(),
-            section_chip(&look, "充电模式").into_any_element(),
+            section_chip(&self.look, "充电模式").into_any_element(),
             mode_island.into_any_element(),
-            section_chip(&look, "电量上限").into_any_element(),
+            section_chip(&self.look, "电量上限").into_any_element(),
             cap_island.into_any_element(),
         ];
 
         root_shell(
-            &look,
+            &self.look,
             self.font.clone(),
             &self.focus_handle,
             "power-scroll",
             &self.scroll_handle,
-            top_bar(&look, "电源与旁路", None),
+            top_bar(&self.look, "电源与旁路", None),
             body,
             self.notice.as_ref(),
         )

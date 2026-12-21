@@ -6,7 +6,7 @@ use denial_look_gpui::{
 };
 use gpui::{
     AnyElement, ClickEvent, Div, ElementId, FocusHandle, Font, FontWeight, ScrollHandle,
-    SharedString, Window, prelude::*, px,
+    SharedString, Window, div, prelude::*, px,
 };
 
 pub const ROW_PAD: f32 = 16.0;

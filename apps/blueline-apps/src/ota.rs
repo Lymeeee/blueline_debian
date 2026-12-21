@@ -11,7 +11,7 @@ use denial_look::{Look, SettingsWatch};
 use denial_look_gpui::{Icon, island, solid};
 use gpui::{
     AnyElement, AsyncApp, ClickEvent, Context, FocusHandle, Focusable, Font, FontWeight,
-    ScrollHandle, WeakEntity, Window, prelude::*, px,
+    ScrollHandle, WeakEntity, Window, div, prelude::*, px,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -913,12 +913,12 @@ impl Focusable for OtaView {
 
 impl Render for OtaView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let look = self.look.clone();
+        let look = &self.look;
         let snap = &self.snap;
         let busy = matches!(snap.phase, OtaPhase::Checking | OtaPhase::Downloading | OtaPhase::Applying);
 
         let refresh_btn = top_icon_button(
-            &look,
+            look,
             "ota-refresh",
             Icon::Retry,
             !busy,
@@ -934,7 +934,7 @@ impl Render for OtaView {
             _ => Icon::Update,
         };
 
-        let mut status_island = island(&look)
+        let mut status_island = island(look)
             .flex()
             .flex_col()
             .gap(px(12.))
@@ -945,7 +945,7 @@ impl Render for OtaView {
                     .flex()
                     .items_center()
                     .gap(px(ROW_GAP))
-                    .child(icon_tile(&look, glyph))
+                    .child(icon_tile(look, glyph))
                     .child(
                         div()
                             .flex_1()
@@ -969,7 +969,7 @@ impl Render for OtaView {
             );
 
         if matches!(snap.phase, OtaPhase::Downloading | OtaPhase::Applying) {
-            status_island = status_island.child(progress_bar(&look, snap.progress));
+            status_island = status_island.child(progress_bar(look, snap.progress));
             if !snap.speed_text.is_empty() {
                 status_island = status_island.child(
                     div()
@@ -982,7 +982,7 @@ impl Render for OtaView {
 
         let actions: Vec<AnyElement> = match snap.phase {
             OtaPhase::Available => vec![action_button(
-                &look,
+                look,
                 "btn-install",
                 "下载并安装",
                 ButtonFill::Accent,
@@ -993,7 +993,7 @@ impl Render for OtaView {
                 }),
             )],
             OtaPhase::UpToDate => vec![action_button(
-                &look,
+                look,
                 "btn-reinstall",
                 "重新刷入此版本",
                 ButtonFill::Control,
@@ -1004,7 +1004,7 @@ impl Render for OtaView {
                 }),
             )],
             OtaPhase::Downloading => vec![action_button(
-                &look,
+                look,
                 "btn-cancel",
                 "取消下载",
                 ButtonFill::Control,
@@ -1016,7 +1016,7 @@ impl Render for OtaView {
                 }),
             )],
             OtaPhase::Error => vec![action_button(
-                &look,
+                look,
                 "btn-retry",
                 "重试",
                 ButtonFill::Accent,
@@ -1034,7 +1034,7 @@ impl Render for OtaView {
                 if self.confirm_reboot {
                     vec![
                         action_button(
-                            &look,
+                            look,
                             "btn-reboot-cancel",
                             "稍后",
                             ButtonFill::Control,
@@ -1046,7 +1046,7 @@ impl Render for OtaView {
                             }),
                         ),
                         action_button(
-                            &look,
+                            look,
                             "btn-reboot-confirm",
                             "确认重启",
                             ButtonFill::Destructive,
@@ -1058,7 +1058,7 @@ impl Render for OtaView {
                     ]
                 } else {
                     vec![action_button(
-                        &look,
+                        look,
                         "btn-reboot",
                         "立即重启",
                         ButtonFill::Accent,
@@ -1084,29 +1084,29 @@ impl Render for OtaView {
             .map(|m| m.version.clone())
             .unwrap_or_else(|| "--".to_owned());
 
-        let version_island = island(&look)
+        let version_island = island(look)
             .flex()
             .flex_col()
-            .child(info_row(&look, "当前版本", snap.local_version.clone()))
-            .child(separator(&look, ROW_PAD))
-            .child(info_row(&look, "最新版本", remote_ver))
-            .child(separator(&look, ROW_PAD))
-            .child(info_row(&look, "运行内核", snap.kernel_release.clone()))
-            .child(separator(&look, ROW_PAD))
-            .child(info_row(&look, "活动槽位", snap.active_slot.clone()));
+            .child(info_row(look, "当前版本", snap.local_version.clone()))
+            .child(separator(look, ROW_PAD))
+            .child(info_row(look, "最新版本", remote_ver))
+            .child(separator(look, ROW_PAD))
+            .child(info_row(look, "运行内核", snap.kernel_release.clone()))
+            .child(separator(look, ROW_PAD))
+            .child(info_row(look, "活动槽位", snap.active_slot.clone()));
 
         let mut body: Vec<AnyElement> = vec![
             status_island.into_any_element(),
-            section_chip(&look, "版本信息").into_any_element(),
+            section_chip(look, "版本信息").into_any_element(),
             version_island.into_any_element(),
         ];
 
         if let Some(m) = &snap.manifest
             && !m.changelog.trim().is_empty()
         {
-            body.push(section_chip(&look, "更新日志").into_any_element());
+            body.push(section_chip(look, "更新日志").into_any_element());
             body.push(
-                island(&look)
+                island(look)
                     .px(px(ROW_PAD))
                     .py(px(14.))
                     .text_size(px(13.))
@@ -1117,12 +1117,12 @@ impl Render for OtaView {
         }
 
         root_shell(
-            &look,
+            look,
             self.font.clone(),
             &self.focus_handle,
             "ota-scroll",
             &self.scroll_handle,
-            top_bar(&look, "系统更新", Some(refresh_btn)),
+            top_bar(look, "系统更新", Some(refresh_btn)),
             body,
             self.notice.as_ref(),
         )
