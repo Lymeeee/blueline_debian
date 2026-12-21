@@ -1,0 +1,27 @@
+From: Lyme <lyme@blueline>
+Subject: [PATCH] interconnect: qcom: sdm845: drop keepalive_sleep from bcm_mm1
+
+sdm845-mainline commit 165cf047 added .keepalive_sleep = true on bcm_mm1
+as a workaround for an SDM845+IPA wake hang. That keeps VCD 4 (MM1 =
+0x20004001) voted non-zero during s2idle, which blocks CX/XO shutdown
+(cxsd=0, aosd=0) even after cx.lvl, mx.lvl, and xo.lvl all drop to 0.
+
+Drop .keepalive_sleep on bcm_mm1 to match upstream mainline Linux and
+test true cxsd/aosd power collapse on blueline.
+
+---
+ drivers/interconnect/qcom/sdm845.c | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/drivers/interconnect/qcom/sdm845.c b/drivers/interconnect/qcom/sdm845.c
+index 111111111111..222222222222 100644
+--- a/drivers/interconnect/qcom/sdm845.c
++++ b/drivers/interconnect/qcom/sdm845.c
+@@ -1281,7 +1281,6 @@ static struct qcom_icc_bcm bcm_sh1 = {
+ static struct qcom_icc_bcm bcm_mm1 = {
+ 	.name = "MM1",
+ 	.keepalive = true,
+-	.keepalive_sleep = true,
+ 	.num_nodes = 7,
+ 	.nodes = { &qxm_camnoc_hf0_uncomp,
+ 		   &qxm_camnoc_hf1_uncomp,

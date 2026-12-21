@@ -1,0 +1,41 @@
+From: Lyme <lyme@blueline>
+Subject: [PATCH] clk: qcom: clk-rpmh: initialize sleep state for active-only clocks
+
+Active-only RPMh clocks (such as RPMH_LN_BB_CLK3_A / ln_bb_clk3_ao used
+by wcd9340) have valid_state_mask = BIT(WAKE) | BIT(ACTIVE). When the
+non-AO peer clock is never prepared, c->last_sent_aggr_state starts at 0
+and c->aggr_state keeps the RPMH_SLEEP_STATE bit cleared.
+
+As a result, has_state_changed(c, RPMH_SLEEP_STATE) always returns false
+in clk_rpmh_send_aggregate_command(), so RPMH_SLEEP_STATE (data = 0) is
+never sent to RPMh. Because rpmh.c leaves sleep_val at UINT_MAX,
+is_req_valid() skips the entry during rpmh_flush() and VRM lnbclka3
+remains voted ON in hardware during sleep, blocking XO shutdown (aosd).
+
+Force sending an initial RPMH_SLEEP_STATE = 0 vote when a clock is first
+transitioned from last_sent_aggr_state == 0 with WAKE enabled.
+
+---
+ drivers/clk/qcom/clk-rpmh.c | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/clk/qcom/clk-rpmh.c b/drivers/clk/qcom/clk-rpmh.c
+index 111111111111..222222222222 100644
+--- a/drivers/clk/qcom/clk-rpmh.c
++++ b/drivers/clk/qcom/clk-rpmh.c
+@@ -163,9 +163,12 @@ static int clk_rpmh_send_aggregate_command(struct clk_rpmh *c)
+ 	on_val = c->res_on_val;
+ 
+ 	for (; state <= RPMH_ACTIVE_ONLY_STATE; state++) {
+-		if (has_state_changed(c, state)) {
+-			if (cmd_state & BIT(state))
+-				cmd.data = on_val;
++		bool force_sleep = state == RPMH_SLEEP_STATE &&
++				   !c->last_sent_aggr_state &&
++				   (cmd_state & BIT(RPMH_WAKE_ONLY_STATE));
++
++		if (has_state_changed(c, state) || force_sleep) {
++			cmd.data = (cmd_state & BIT(state)) ? on_val : 0;
+ 
+ 			wait = cmd_state && state == RPMH_ACTIVE_ONLY_STATE;
+ 			ret = clk_rpmh_send(c, state, &cmd, wait);
