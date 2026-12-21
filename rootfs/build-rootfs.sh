@@ -87,7 +87,9 @@ case "${PROFILE}" in
     ;;
   denial)
     PROFILE_PKGS=(
-      foot
+      kitty
+      thunar
+      gvfs
       firefox-esr
       pipewire-audio
       mesa-vulkan-drivers
@@ -176,6 +178,7 @@ chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-ota-apply"
 chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-usb-gadget.sh"
 chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-wifi-fix.sh"
 chmod +x "${ROOTFS_DIR}/usr/lib/systemd/system-sleep/blueline-resume.sh"
+chmod +x "${ROOTFS_DIR}/usr/lib/systemd/system-sleep/blueline-usb-sleep.sh"
 cat > "${ROOTFS_DIR}/etc/blueline-ota-version" <<EOF
 {
   "version": "${OTA_VERSION:-dev}",

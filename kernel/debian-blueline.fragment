@@ -51,3 +51,6 @@ CONFIG_LOCK_DOWN_KERNEL_FORCE_NONE=y
 # Disable simplefb so boot stays cleanly on bootloader splash until msm_dpu takes over
 CONFIG_FRAMEBUFFER_CONSOLE_ROTATION=y
 # CONFIG_FB_SIMPLE is not set
+
+# Expose /sys/power/pm_debug_messages and /sys/power/pm_print_times for s2idle diagnostics
+CONFIG_PM_DEBUG=y

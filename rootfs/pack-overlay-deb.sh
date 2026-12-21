@@ -19,7 +19,8 @@ chmod 755 \
   "${PKG_DIR}/usr/local/sbin/blueline-ota-apply" \
   "${PKG_DIR}/usr/local/sbin/blueline-usb-gadget.sh" \
   "${PKG_DIR}/usr/local/sbin/blueline-wifi-fix.sh" \
-  "${PKG_DIR}/usr/lib/systemd/system-sleep/blueline-resume.sh"
+  "${PKG_DIR}/usr/lib/systemd/system-sleep/blueline-resume.sh" \
+  "${PKG_DIR}/usr/lib/systemd/system-sleep/blueline-usb-sleep.sh"
 
 mkdir -p "${PKG_DIR}/usr/share/alsa/ucm2/conf.d/sdm845"
 ln -sf "../../Google/blueline/Pixel 3.conf" "${PKG_DIR}/usr/share/alsa/ucm2/conf.d/sdm845/Pixel 3.conf"

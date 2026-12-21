@@ -70,7 +70,7 @@ new file mode 100644
 index 000000000000..111111111111
 --- /dev/null
 +++ b/drivers/soc/qcom/smp2p_sleepstate.c
-@@ -0,0 +1,116 @@
+@@ -0,0 +1,118 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Qualcomm SMP2P APSS sleepstate notifier for SLPI/remoteproc sensors
@@ -144,8 +144,10 @@ index 000000000000..111111111111
 +
 +	irq = platform_get_irq_optional(pdev, 0);
 +	if (irq >= 0) {
-+		ret = devm_request_irq(&pdev->dev, irq, smp2p_sleepstate_irq,
-+				       IRQF_NO_SUSPEND, "smp2p-sleepstate", ss);
++		ret = devm_request_threaded_irq(&pdev->dev, irq, NULL,
++						smp2p_sleepstate_irq,
++						IRQF_ONESHOT | IRQF_NO_SUSPEND,
++						"smp2p-sleepstate", ss);
 +		if (ret)
 +			dev_warn(&pdev->dev, "failed to request sleepstate irq: %d\n", ret);
 +		else

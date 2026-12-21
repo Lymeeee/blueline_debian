@@ -1,0 +1,35 @@
+From: Lyme <lyme@blueline>
+Subject: [PATCH] scsi: ufs: ufs-qcom: guard ufs_qcom_enable_lane_clks() against double enable
+
+ufs_qcom_disable_lane_clks() checks host->is_lane_clks_enabled before
+calling clk_bulk_disable_unprepare(), but ufs_qcom_enable_lane_clks()
+calls clk_bulk_prepare_enable() unconditionally.
+
+During runtime/system resume, both ufs_qcom_setup_clocks(PRE_CHANGE)
+(when the link is in hibern8) and ufs_qcom_resume() can call
+ufs_qcom_enable_lane_clks() while lane clocks are already enabled,
+permanently leaking +1 enable/prepare refcount on all 8 UFS clocks and
+bi_tcxo on every resume cycle. That prevents XO/CX/AOSS sleep collapse
+(aosd=0, cxsd=0) during s2idle.
+
+Mirror ufs_qcom_disable_lane_clks() by returning early when
+host->is_lane_clks_enabled is already true.
+
+---
+ drivers/ufs/host/ufs-qcom.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/drivers/ufs/host/ufs-qcom.c b/drivers/ufs/host/ufs-qcom.c
+index 111111111111..222222222222 100644
+--- a/drivers/ufs/host/ufs-qcom.c
++++ b/drivers/ufs/host/ufs-qcom.c
+@@ -355,6 +355,9 @@ static int ufs_qcom_enable_lane_clks(struct ufs_qcom_host *host)
+ {
+ 	int err;
+ 
++	if (host->is_lane_clks_enabled)
++		return 0;
++
+ 	err = clk_bulk_prepare_enable(host->num_clks, host->clks);
+ 	if (err)
+ 		return err;

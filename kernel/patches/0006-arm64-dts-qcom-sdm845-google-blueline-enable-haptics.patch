@@ -59,7 +59,7 @@
 +};
 +
 +&wcd9340 {
-+	clocks = <&rpmhcc RPMH_LN_BB_CLK3>;
++	clocks = <&rpmhcc RPMH_LN_BB_CLK3_A>;
 +	reset-gpios = <&tlmm 64 GPIO_ACTIVE_HIGH>;
 +	vdd-buck-supply = <&vreg_s4a_1p8>;
 +	vdd-buck-sido-supply = <&vreg_s4a_1p8>;
