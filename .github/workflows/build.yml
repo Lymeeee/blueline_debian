@@ -375,6 +375,29 @@ jobs:
           name: blueline-debian-${{ env.DEBIAN_SUITE }}-${{ env.PROFILE }}
           path: out/images
 
+      - name: Download latest COSMIC app artifacts (optional)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEBIAN_SUITE: ${{ env.DEBIAN_SUITE }}
+        run: |
+          set -euo pipefail
+          mkdir -p out/cosmic
+          COSMIC_RUN_ID="$(gh run list --workflow=build-cosmic-apps.yml --status=success --limit 1 --json databaseId --jq '.[0].databaseId // empty' || true)"
+          if [ -z "${COSMIC_RUN_ID}" ]; then
+            echo "No successful build-cosmic-apps.yml run found yet; skipping COSMIC .debs."
+            exit 0
+          fi
+          echo "Downloading COSMIC app .debs from run ${COSMIC_RUN_ID}..."
+          for ART in \
+            "cosmic-icons-all-${DEBIAN_SUITE}" \
+            "cosmic-files-arm64-${DEBIAN_SUITE}" \
+            "cosmic-term-arm64-${DEBIAN_SUITE}" \
+            "cosmic-edit-arm64-${DEBIAN_SUITE}" \
+            "cosmic-player-arm64-${DEBIAN_SUITE}"; do
+            gh run download "${COSMIC_RUN_ID}" --name "${ART}" --dir out/cosmic || echo "WARN: artifact ${ART} not found in run ${COSMIC_RUN_ID}"
+          done
+          ls -lh out/cosmic/ || true
+
       - name: Package blueline-overlay .deb and generate OTA manifest.json
         env:
           GH_TOKEN: ${{ github.token }}
@@ -399,6 +422,17 @@ jobs:
           cp -v "${KERNEL_DEB}" out/ota/
           cp -v "${APPS_DEB}" out/ota/
           cp -v out/droidloom/droidloom-*.deb out/ota/
+          shopt -s nullglob
+          COSMIC_DEBS=(out/cosmic/cosmic-*.deb)
+          if [ "${#COSMIC_DEBS[@]}" -gt 0 ]; then
+            cp -v "${COSMIC_DEBS[@]}" out/ota/
+          fi
+          shopt -u nullglob
+
+          EXTRA_DEBS=(out/ota/droidloom-*.deb)
+          shopt -s nullglob
+          EXTRA_DEBS+=(out/ota/cosmic-*.deb)
+          shopt -u nullglob
 
           CHANGELOG="$(git log -n 5 --pretty=format:'- %h %s')"
 
@@ -408,7 +442,7 @@ jobs:
             "out/ota/$(basename "${KERNEL_DEB}")" \
             "out/ota/$(basename "${APPS_DEB}")" \
             "${OVERLAY_DEB}" \
-            out/ota/droidloom-*.deb <<'PYEOF'
+            "${EXTRA_DEBS[@]}" <<'PYEOF'
           import hashlib, json, subprocess, sys
           from datetime import datetime, timezone
           from pathlib import Path
@@ -418,6 +452,17 @@ jobs:
           deb_paths = [Path(p) for p in sys.argv[9:12]]
           extra_paths = [Path(p) for p in sys.argv[12:]]
           base_url = f"https://github.com/{repo}/releases/download/{tag}"
+
+          APT_DEPENDS_MAP = {
+              "droidloom": ["nftables", "iptables", "adb", "zstd", "fonts-noto-color-emoji"],
+              "cosmic-files": ["gvfs", "gvfs-backends", "xdg-utils"],
+              "cosmic-player": [
+                  "gstreamer1.0-plugins-base",
+                  "gstreamer1.0-plugins-good",
+                  "gstreamer1.0-plugins-bad",
+                  "gstreamer1.0-libav",
+              ],
+          }
 
           def meta(p: Path, with_dpkg: bool = False) -> dict:
               h = hashlib.sha256()
@@ -435,7 +480,12 @@ jobs:
                   pver = subprocess.check_output(["dpkg-deb", "-f", str(p), "Version"], text=True).strip()
                   d["package"] = pkg
                   d["pkg_version"] = pver
-                  d["apt_depends"] = ["nftables", "iptables", "adb", "zstd", "fonts-noto-color-emoji"]
+                  if pkg in APT_DEPENDS_MAP:
+                      d["apt_depends"] = APT_DEPENDS_MAP[pkg]
+                  elif pkg.startswith("droidloom"):
+                      d["apt_depends"] = APT_DEPENDS_MAP["droidloom"]
+                  else:
+                      d["apt_depends"] = []
               return d
 
           manifest = {

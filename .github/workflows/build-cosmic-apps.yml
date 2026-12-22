@@ -1,0 +1,259 @@
+name: Build COSMIC Apps (arm64 Debian)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Git tag, branch, or commit SHA for pop-os/cosmic-* repos'
+        required: true
+        default: 'master'
+        type: string
+      debian_suite:
+        description: 'Target Debian suite container'
+        required: true
+        default: 'trixie'
+        type: choice
+        options:
+          - trixie
+          - sid
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/build-cosmic-apps.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build-cosmic-icons:
+    name: Build cosmic-icons (all Debian ${{ inputs.debian_suite || 'trixie' }})
+    runs-on: ubuntu-24.04-arm
+    container: debian:${{ inputs.debian_suite || 'trixie' }}
+    env:
+      DEBIAN_SUITE: ${{ inputs.debian_suite || 'trixie' }}
+      COSMIC_REF: ${{ inputs.ref || 'master' }}
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            git ca-certificates dpkg-dev just
+
+      - name: Fetch and package pop-os/cosmic-icons
+        run: |
+          set -euo pipefail
+          rm -rf work/cosmic-icons out/stage out/debs
+          mkdir -p work/cosmic-icons out/stage out/debs
+
+          git init work/cosmic-icons
+          git -C work/cosmic-icons remote add origin https://github.com/pop-os/cosmic-icons.git
+          git -C work/cosmic-icons fetch --depth=1 origin "${COSMIC_REF}"
+          git -C work/cosmic-icons checkout FETCH_HEAD
+          SHORT_SHA="$(git -C work/cosmic-icons rev-parse --short=8 HEAD)"
+          PKG_VER="0.1.0+git$(date -u +%Y%m%d).${SHORT_SHA}-${DEBIAN_SUITE}1"
+
+          (
+            cd work/cosmic-icons
+            just rootdir="${GITHUB_WORKSPACE}/out/stage" prefix=/usr install
+          )
+
+          mkdir -p out/stage/DEBIAN
+          cat > out/stage/DEBIAN/control <<EOF
+          Package: cosmic-icons
+          Version: ${PKG_VER}
+          Section: misc
+          Priority: optional
+          Architecture: all
+          Maintainer: blueline_debian <noreply@localhost>
+          Recommends: hicolor-icon-theme
+          Replaces: cosmic-files (<= 1.12.0+git20261222.77c026b3-trixie1)
+          Description: Freedesktop icon theme for COSMIC desktop applications
+           Standalone packaging of pop-os/cosmic-icons shared across COSMIC apps.
+           Source ref: ${COSMIC_REF} (${SHORT_SHA})
+          EOF
+
+          DEB_PATH="out/debs/cosmic-icons_${PKG_VER}_all.deb"
+          dpkg-deb --root-owner-group --build out/stage "${DEB_PATH}"
+          ls -lh "${DEB_PATH}"
+          dpkg-deb -I "${DEB_PATH}"
+
+      - name: Upload cosmic-icons .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cosmic-icons-all-${{ env.DEBIAN_SUITE }}
+          path: out/debs/cosmic-icons_*_all.deb
+          retention-days: 30
+
+  build-cosmic-app:
+    name: Build ${{ matrix.app }} (arm64 Debian ${{ inputs.debian_suite || 'trixie' }})
+    runs-on: ubuntu-24.04-arm
+    container: debian:${{ inputs.debian_suite || 'trixie' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: cosmic-files
+            repo: https://github.com/pop-os/cosmic-files.git
+            bin: cosmic-files
+            section: utils
+            extra_dev_deps: ""
+            recommends: "cosmic-icons, gvfs, gvfs-backends, xdg-utils, hicolor-icon-theme"
+            description: "COSMIC desktop file manager"
+          - app: cosmic-term
+            repo: https://github.com/pop-os/cosmic-term.git
+            bin: cosmic-term
+            section: utils
+            extra_dev_deps: "libinput-dev libglvnd-dev libxcursor-dev libxi-dev libxrandr-dev libasound2-dev"
+            recommends: "cosmic-icons, hicolor-icon-theme"
+            description: "COSMIC desktop terminal emulator"
+          - app: cosmic-edit
+            repo: https://github.com/pop-os/cosmic-edit.git
+            bin: cosmic-edit
+            section: editors
+            extra_dev_deps: "libclang-dev libgbm-dev libseat-dev libudev-dev libinput-dev libglvnd-dev"
+            recommends: "cosmic-icons, hicolor-icon-theme"
+            description: "COSMIC desktop text editor"
+          - app: cosmic-player
+            repo: https://github.com/pop-os/cosmic-player.git
+            bin: cosmic-player
+            section: video
+            extra_dev_deps: "libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev"
+            recommends: "cosmic-icons, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, hicolor-icon-theme"
+            description: "COSMIC desktop media player"
+    env:
+      DEBIAN_SUITE: ${{ inputs.debian_suite || 'trixie' }}
+      COSMIC_REF: ${{ inputs.ref || 'master' }}
+      CARGO_HOME: /github/home/.cargo
+      RUSTUP_HOME: /github/home/.rustup
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential pkg-config git curl ca-certificates dpkg-dev just \
+            libglib2.0-dev libxkbcommon-dev libwayland-dev libvulkan-dev \
+            libdbus-1-dev libssl-dev libfontconfig1-dev libfreetype-dev \
+            libexpat1-dev libzstd-dev liblzma-dev libbz2-dev \
+            libxcb1-dev libxcb-xkb-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libx11-dev desktop-file-utils file ${{ matrix.extra_dev_deps }}
+
+      - name: Install Rust stable toolchain
+        run: |
+          set -euo pipefail
+          if [ ! -x "${CARGO_HOME}/bin/cargo" ]; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+          fi
+          echo "${CARGO_HOME}/bin" >> "${GITHUB_PATH}"
+          "${CARGO_HOME}/bin/rustc" --version
+          "${CARGO_HOME}/bin/cargo" --version
+
+      - name: Fetch ${{ matrix.app }} source
+        id: src
+        run: |
+          set -euo pipefail
+          APP="${{ matrix.app }}"
+          rm -rf "work/${APP}"
+          mkdir -p "work/${APP}"
+          git init "work/${APP}"
+          git -C "work/${APP}" remote add origin "${{ matrix.repo }}"
+          git -C "work/${APP}" fetch --depth=1 origin "${COSMIC_REF}"
+          git -C "work/${APP}" checkout FETCH_HEAD
+          SHORT_SHA="$(git -C "work/${APP}" rev-parse --short=8 HEAD)"
+          BASE_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "work/${APP}/Cargo.toml" | head -n1)"
+          BASE_VER="${BASE_VER:-0.1.0}"
+          PKG_VER="${BASE_VER}+git$(date -u +%Y%m%d).${SHORT_SHA}-${DEBIAN_SUITE}1"
+          echo "short_sha=${SHORT_SHA}" >> "${GITHUB_OUTPUT}"
+          echo "pkg_ver=${PKG_VER}" >> "${GITHUB_OUTPUT}"
+          echo "Resolved ${APP} ${COSMIC_REF} -> ${SHORT_SHA} (package version ${PKG_VER})"
+
+      - name: Restore Cargo registry & git cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            /github/home/.cargo/registry
+            /github/home/.cargo/git
+          key: blueline-${{ matrix.app }}-cargo-${{ env.DEBIAN_SUITE }}-${{ hashFiles(format('work/{0}/Cargo.lock', matrix.app)) }}
+          restore-keys: |
+            blueline-${{ matrix.app }}-cargo-${{ env.DEBIAN_SUITE }}-
+
+      - name: Build ${{ matrix.app }} (release)
+        run: |
+          set -euo pipefail
+          cd "work/${{ matrix.app }}"
+          just build-release
+
+      - name: Stage ${{ matrix.app }}
+        run: |
+          set -euo pipefail
+          STAGE="${GITHUB_WORKSPACE}/out/stage"
+          rm -rf "${STAGE}"
+          mkdir -p "${STAGE}"
+
+          (
+            cd "work/${{ matrix.app }}"
+            just rootdir="${STAGE}" prefix=/usr install
+          )
+
+          BIN_PATH="${STAGE}/usr/bin/${{ matrix.bin }}"
+          if [ -f "${BIN_PATH}" ]; then
+            strip "${BIN_PATH}" || true
+          else
+            echo "ERROR: ${BIN_PATH} not found" >&2
+            exit 1
+          fi
+
+      - name: Package .deb with exact Debian shlibdeps
+        run: |
+          set -euo pipefail
+          APP="${{ matrix.app }}"
+          STAGE="${GITHUB_WORKSPACE}/out/stage"
+          PKG_VER="${{ steps.src.outputs.pkg_ver }}"
+          PKG_DIR="${GITHUB_WORKSPACE}/out/pkg"
+          DEB_DIR="${GITHUB_WORKSPACE}/out/debs"
+          DEB_PATH="${DEB_DIR}/${APP}_${PKG_VER}_arm64.deb"
+
+          rm -rf "${PKG_DIR}" "${DEB_DIR}"
+          mkdir -p "${STAGE}/DEBIAN" "${PKG_DIR}/debian" "${DEB_DIR}"
+
+          cat > "${PKG_DIR}/debian/control" <<EOF
+          Source: ${APP}
+          Section: ${{ matrix.section }}
+          Priority: optional
+          Maintainer: blueline_debian <noreply@localhost>
+
+          Package: ${APP}
+          Architecture: arm64
+          EOF
+
+          SHLIB_DEPS="$(cd "${PKG_DIR}" && dpkg-shlibdeps -O "${STAGE}/usr/bin/${{ matrix.bin }}" | sed 's/^shlibs:Depends=//')"
+          echo "Resolved shlibs:Depends=${SHLIB_DEPS}"
+
+          cat > "${STAGE}/DEBIAN/control" <<EOF
+          Package: ${APP}
+          Version: ${PKG_VER}
+          Section: ${{ matrix.section }}
+          Priority: optional
+          Architecture: arm64
+          Maintainer: blueline_debian <noreply@localhost>
+          Depends: ${SHLIB_DEPS}
+          Recommends: ${{ matrix.recommends }}
+          Description: ${{ matrix.description }} (built for Debian ${DEBIAN_SUITE} arm64)
+           Standalone arm64 build of ${APP} compiled inside
+           debian:${DEBIAN_SUITE} for exact ABI and shared library compatibility.
+           Source ref: ${COSMIC_REF} (${{ steps.src.outputs.short_sha }})
+          EOF
+
+          dpkg-deb --root-owner-group --build "${STAGE}" "${DEB_PATH}"
+          ls -lh "${DEB_PATH}"
+          dpkg-deb -I "${DEB_PATH}"
+
+      - name: Upload ${{ matrix.app }} .deb artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.app }}-arm64-${{ env.DEBIAN_SUITE }}
+          path: out/debs/${{ matrix.app }}_*_arm64.deb
+          retention-days: 30
