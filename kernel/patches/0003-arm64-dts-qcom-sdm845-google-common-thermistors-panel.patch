@@ -2,11 +2,11 @@ From 7f3cedc94ad211dcad3c3cf44cd37ddbcaaef96c Mon Sep 17 00:00:00 2001
 From: blueline_debian <blueline-ci@github-actions>
 Date: Thu, 10 Dec 2026 19:10:39 +0800
 Subject: [PATCH] arm64: dts: qcom: sdm845-google-common: enable board
- thermistors
+ thermistors and restore panel regulator-always-on
 
 ---
- .../boot/dts/qcom/sdm845-google-common.dtsi   | 198 ++++++++++++++++++
- 1 file changed, 198 insertions(+)
+ .../boot/dts/qcom/sdm845-google-common.dtsi   | 204 ++++++++++++++++++
+ 1 file changed, 204 insertions(+)
 
 diff --git a/arch/arm64/boot/dts/qcom/sdm845-google-common.dtsi b/arch/arm64/boot/dts/qcom/sdm845-google-common.dtsi
 index 2e46166..e504bb2 100644
@@ -105,7 +105,27 @@ index 2e46166..e504bb2 100644
  };
  
  &adsp_pas {
-@@ -694,6 +780,113 @@
+@@ -308,6 +394,11 @@
+ 			regulator-max-microvolt = <1800000>;
+ 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+ 			regulator-boot-on;
++			/*
++			 * LG SW43408 panel on blueline cannot recover cleanly if
++			 * its regulators are turned off during display blanking.
++			 */
++			regulator-always-on;
+ 		};
+ 
+ 		vreg_l17a_1p3: ldo17 {
+@@ -365,6 +456,7 @@
+ 			regulator-max-microvolt = <3008000>;
+ 			regulator-initial-mode = <RPMH_REGULATOR_MODE_LPM>;
+ 			regulator-boot-on;
++			regulator-always-on;
+ 		};
+ 
+ 		vreg_lvs1_1p8: lvs1 {
+@@ -694,6 +786,113 @@
  	status = "okay";
  };
  
@@ -219,7 +239,7 @@ index 2e46166..e504bb2 100644
  &pm8998_gpios {
  	volume_up_gpio: vol-up-active-state {
  		pins = "gpio6";
-@@ -702,6 +895,11 @@
+@@ -702,6 +901,11 @@
  		bias-pull-up;
  		qcom,drive-strength = <0>;
  	};

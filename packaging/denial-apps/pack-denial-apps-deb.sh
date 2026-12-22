@@ -73,6 +73,14 @@ for svc in services/modem/dmail services/camera/braun services/sensors/steinerd 
   make -C "${PHONEWAVE_DIR}/${svc}" DESTDIR="${PKG_DIR}" PREFIX=/usr install
 done
 
+# Override upstream modem-setup (checks only remoteproc name == "modem") with
+# blueline's version that also accepts 4080000.remoteproc (qcom,sdm845-mss-pil).
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BLUELINE_MODEM_SETUP="${SCRIPT_DIR}/../../rootfs/overlay/usr/lib/dmail/modem-setup"
+if [ -f "${BLUELINE_MODEM_SETUP}" ]; then
+  install -m 0755 "${BLUELINE_MODEM_SETUP}" "${PKG_DIR}/usr/lib/dmail/modem-setup"
+fi
+
 if [ -f "${PKG_DIR}/usr/lib/systemd/user/callaudio.service" ]; then
   ln -sf ../callaudio.service \
     "${PKG_DIR}/usr/lib/systemd/user/default.target.wants/callaudio.service"
