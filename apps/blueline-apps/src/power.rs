@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::Duration;
 
 use denial_look::{Look, PRESSED_FILL, SettingsWatch};
@@ -18,6 +19,9 @@ const CHARGER_DIR: &str = "/sys/class/power_supply/pmi8998-charger";
 const BATTERY_DIR: &str = "/sys/class/power_supply/qcom-battery";
 const WIRELESS_DIR: &str = "/sys/class/power_supply/wireless";
 const CHARGE_BEHAVIOUR_PATH: &str = "/sys/class/power_supply/pmi8998-charger/charge_behaviour";
+const HDR_OUTPUT: &str = "DSI-1";
+const HDR_WHITE_NITS: &str = "180";
+const HDR_PRIMARIES: &str = "bt2020";
 
 #[derive(Default, Clone)]
 struct PowerMetrics {
@@ -84,6 +88,55 @@ fn write_mode(mode: &str) -> Result<(), String> {
     fs::write(CHARGE_BEHAVIOUR_PATH, format!("{mode}\n")).map_err(|e| e.to_string())
 }
 
+fn read_hdr_enabled() -> Option<bool> {
+    let out = Command::new("denialctl")
+        .args(["color", "hdr"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("HDR:") else {
+            continue;
+        };
+        let rest = rest.trim();
+        let Some(after) = rest.strip_prefix(HDR_OUTPUT) else {
+            continue;
+        };
+        let state = after.trim().trim_start_matches(':').trim();
+        if state.starts_with("on") {
+            return Some(true);
+        }
+        if state.starts_with("off") {
+            return Some(false);
+        }
+    }
+    None
+}
+
+fn write_hdr_enabled(enabled: bool) -> Result<(), String> {
+    let mut cmd = Command::new("denialctl");
+    cmd.args(["color", "hdr", HDR_OUTPUT]);
+    if enabled {
+        cmd.args(["on", HDR_WHITE_NITS, HDR_PRIMARIES]);
+    } else {
+        cmd.arg("off");
+    }
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        if stderr.is_empty() {
+            Err(format!("exit {}", out.status))
+        } else {
+            Err(stderr)
+        }
+    }
+}
+
 pub struct PowerView {
     look: Look,
     font: Font,
@@ -91,6 +144,7 @@ pub struct PowerView {
     scroll_handle: ScrollHandle,
     tcpm_dir: Option<PathBuf>,
     limit_pct: i32,
+    hdr_enabled: Option<bool>,
     metrics: PowerMetrics,
     notice: Option<Notice>,
     notice_gen: u64,
@@ -107,6 +161,7 @@ impl PowerView {
             scroll_handle: ScrollHandle::new(),
             tcpm_dir: find_tcpm_dir(),
             limit_pct: 0,
+            hdr_enabled: read_hdr_enabled(),
             metrics: PowerMetrics::default(),
             notice: None,
             notice_gen: 0,
@@ -119,11 +174,14 @@ impl PowerView {
                 return;
             };
             while watch.changed().await.is_ok() {
-                let look = cx.background_spawn(async { Look::load() }).await;
+                let (look, hdr_enabled) = cx
+                    .background_spawn(async { (Look::load(), read_hdr_enabled()) })
+                    .await;
                 if this
                     .update(cx, |v, cx| {
                         v.font = gpui::font(look.font_family(&cx.text_system().all_font_names()));
                         v.look = look;
+                        v.hdr_enabled = hdr_enabled;
                         cx.notify();
                     })
                     .is_err()
@@ -184,6 +242,23 @@ impl PowerView {
             }
             Err(err) => {
                 self.show_notice(format!("写入失败: {err}"), true, cx);
+            }
+        }
+    }
+
+    fn set_hdr(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        match write_hdr_enabled(enabled) {
+            Ok(()) => {
+                self.hdr_enabled = Some(enabled);
+                let msg = if enabled {
+                    "已开启 HDR"
+                } else {
+                    "已关闭 HDR"
+                };
+                self.show_notice(msg.to_owned(), false, cx);
+            }
+            Err(err) => {
+                self.show_notice(format!("HDR 切换失败: {err}"), true, cx);
             }
         }
     }
@@ -448,6 +523,47 @@ impl Render for PowerView {
                     .child("达到上限自动切换旁路供电，回落 5% 后恢复充电；仅在本窗口运行时生效。"),
             );
 
+        let hdr_options: &[(bool, &'static str)] = &[(false, "关闭"), (true, "开启")];
+        let hdr_seg = div()
+            .flex()
+            .p(px(3.))
+            .gap(px(3.))
+            .rounded(control_radius(&self.look))
+            .bg(control_fill(&self.look))
+            .children(hdr_options.iter().map(|&(enabled, label)| {
+                let selected = self.hdr_enabled == Some(enabled);
+                segmented_option(
+                    &self.look,
+                    if enabled { "hdr-on" } else { "hdr-off" },
+                    label,
+                    selected,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.set_hdr(enabled, cx);
+                    }),
+                )
+            }));
+
+        let hdr_hint = match self.hdr_enabled {
+            Some(true) => "当前开启 BT.2020 PQ（SDR 白点 180 cd/m²）；关闭后恢复 ICC 出厂校准曲线。",
+            Some(false) => "当前为 SDR 模式（使用 ICC 出厂校准曲线）；开启后启用 BT.2020 PQ。",
+            None => "未检测到可用的 HDR 显示输出（denialctl color hdr）。",
+        };
+
+        let hdr_island = island(&self.look)
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .px(px(ROW_PAD))
+            .py(px(14.))
+            .child(hdr_seg)
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(solid(self.look.palette.secondary))
+                    .child(hdr_hint),
+            );
+
         let _ = Path::new(CHARGER_DIR);
 
         let body: Vec<AnyElement> = vec![
@@ -456,6 +572,8 @@ impl Render for PowerView {
             mode_island.into_any_element(),
             section_chip(&self.look, "电量上限").into_any_element(),
             cap_island.into_any_element(),
+            section_chip(&self.look, "显示 HDR").into_any_element(),
+            hdr_island.into_any_element(),
         ];
 
         root_shell(
