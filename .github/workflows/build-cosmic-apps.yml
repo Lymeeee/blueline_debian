@@ -180,6 +180,23 @@ jobs:
           restore-keys: |
             blueline-${{ matrix.app }}-cargo-${{ env.DEBIAN_SUITE }}-
 
+      - name: Patch cosmic-player (nullable GstTagList signals)
+        if: matrix.app == 'cosmic-player'
+        run: |
+          set -euo pipefail
+          MAIN_RS="work/cosmic-player/src/main.rs"
+          for sig in get-video-tags get-audio-tags get-text-tags; do
+            OLD="let tags: gst::TagList = pipeline.emit_by_name(\"${sig}\", &\[&i\]);"
+            NEW="let tags: gst::TagList = pipeline.emit_by_name::<Option<gst::TagList>>(\"${sig}\", \\&[\\&i]).unwrap_or_else(gst::TagList::new);"
+            if grep -q "${OLD}" "${MAIN_RS}"; then
+              sed -i "s|${OLD}|${NEW}|g" "${MAIN_RS}"
+              echo "Patched ${sig} in ${MAIN_RS}"
+            else
+              echo "WARN: pattern for ${sig} not found in ${MAIN_RS} (upstream may have fixed it)"
+            fi
+          done
+          grep -n "get-\(video\|audio\|text\)-tags" "${MAIN_RS}" || true
+
       - name: Build ${{ matrix.app }} (release)
         run: |
           set -euo pipefail
@@ -204,6 +221,14 @@ jobs:
           else
             echo "ERROR: ${BIN_PATH} not found" >&2
             exit 1
+          fi
+
+          if [ "${{ matrix.app }}" = "cosmic-player" ]; then
+            DESKTOP="${STAGE}/usr/share/applications/com.system76.CosmicPlayer.desktop"
+            if [ -f "${DESKTOP}" ]; then
+              sed -i 's|^Exec=cosmic-player %U$|Exec=env WGPU_BACKEND=gl cosmic-player %U|' "${DESKTOP}"
+              grep -E '^Exec=' "${DESKTOP}"
+            fi
           fi
 
       - name: Package .deb with exact Debian shlibdeps

@@ -382,7 +382,39 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p out/cosmic
-          COSMIC_RUN_ID="$(gh run list --workflow=build-cosmic-apps.yml --status=success --limit 1 --json databaseId --jq '.[0].databaseId // empty' || true)"
+
+          COSMIC_RUN_ID=""
+          # If build-cosmic-apps.yml was triggered for this same commit, wait for it
+          # so the OTA release doesn't race ahead and miss the newly built .debs.
+          SAME_COMMIT_INFO="$(gh run list --workflow=build-cosmic-apps.yml --commit "${GITHUB_SHA}" --limit 1 --json databaseId,status,conclusion --jq '.[0] // empty' || true)"
+          if [ -n "${SAME_COMMIT_INFO}" ]; then
+            SC_ID="$(jq -r '.databaseId' <<< "${SAME_COMMIT_INFO}")"
+            SC_STATUS="$(jq -r '.status' <<< "${SAME_COMMIT_INFO}")"
+            SC_CONCLUSION="$(jq -r '.conclusion // empty' <<< "${SAME_COMMIT_INFO}")"
+            echo "Found build-cosmic-apps.yml run ${SC_ID} for commit ${GITHUB_SHA} (status=${SC_STATUS}, conclusion=${SC_CONCLUSION:-none})."
+            if [ "${SC_STATUS}" != "completed" ]; then
+              echo "Waiting for build-cosmic-apps.yml run ${SC_ID} to finish (up to 30m)..."
+              for i in $(seq 1 60); do
+                sleep 30
+                SC_INFO="$(gh run view "${SC_ID}" --json status,conclusion || true)"
+                SC_STATUS="$(jq -r '.status // empty' <<< "${SC_INFO}")"
+                SC_CONCLUSION="$(jq -r '.conclusion // empty' <<< "${SC_INFO}")"
+                echo "  [${i}/60] run ${SC_ID}: status=${SC_STATUS} conclusion=${SC_CONCLUSION:-none}"
+                if [ "${SC_STATUS}" = "completed" ]; then
+                  break
+                fi
+              done
+            fi
+            if [ "${SC_STATUS}" = "completed" ] && [ "${SC_CONCLUSION}" = "success" ]; then
+              COSMIC_RUN_ID="${SC_ID}"
+            else
+              echo "WARN: build-cosmic-apps.yml run ${SC_ID} did not succeed (status=${SC_STATUS}, conclusion=${SC_CONCLUSION:-none}); falling back to latest successful run."
+            fi
+          fi
+
+          if [ -z "${COSMIC_RUN_ID}" ]; then
+            COSMIC_RUN_ID="$(gh run list --workflow=build-cosmic-apps.yml --status=success --limit 1 --json databaseId --jq '.[0].databaseId // empty' || true)"
+          fi
           if [ -z "${COSMIC_RUN_ID}" ]; then
             echo "No successful build-cosmic-apps.yml run found yet; skipping COSMIC .debs."
             exit 0
