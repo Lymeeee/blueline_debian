@@ -3,37 +3,15 @@ Subject: [PATCH] media: i2c: add LC898219XI VCM driver and enable Pixel 3 rear a
 
 Google Pixel 3 (blueline) uses an ON Semiconductor LC898219XI closed-loop
 Hall-effect VCM actuator at cci_i2c0 0x72 for the rear IMX363 camera.
-Previously patch 0006 deleted `lens-focus` from `camera@1a` because no
-driver matched `onnn,lc898219xi`, leaving rear autofocus completely disabled.
-
-Add the `lc898219xi` V4L2 lens subdevice driver:
-- Enables both `vdd` (rear_cam_avdd 2.8V) and `vio` (vreg_lvs1_1p8 1.8V) rails.
-- Verifies chip ID (0xF0 == 0xA5), runs the standby release & EEPROM load
-  sequence (0xE0 = 0x01, poll 0xB3 & 0xE0 == 0), and enables closed-loop
-  servo (0x8C = 0xE9).
-- Maps V4L2_CID_FOCUS_ABSOLUTE (0..1023, default 512) linearly across the
-  measured Pixel 3 linear Hall travel (-512..+640 in 12-bit two's complement
-  at register 0x84).
-- Holds runtime PM active across subdev open/close so the lens stays powered
-  and holds focus while streaming, and autosuspends 1s after close.
-
-Restore `lens-focus` on Pixel 3's rear IMX363 and provide `vio-supply` on
-`&rear_cam_vcm`.
+Restore `lens-focus` on Pixel 3's rear IMX363, provide `vio-supply` on
+`&rear_cam_vcm`, and add the `lc898219xi` V4L2 lens subdevice driver.
 
 ---
- arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts |   7 +-
- drivers/media/i2c/Kconfig                           |  10 +
- drivers/media/i2c/Makefile                          |   1 +
- drivers/media/i2c/lc898219xi.c                      | 286 ++++++++++++++++++++
- 4 files changed, 299 insertions(+), 5 deletions(-)
- create mode 100644 drivers/media/i2c/lc898219xi.c
-
 diff --git a/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts b/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
-index 8524d72..9a7c311 100644
+index 3ba8824..820f69d 100644
 --- a/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
 +++ b/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
-@@ -188,9 +188,7 @@
- &framebuffer0 {
+@@ -187,10 +187,8 @@
  	status = "disabled";
  };
  
@@ -44,8 +22,10 @@ index 8524d72..9a7c311 100644
 +&rear_cam_vcm {
 +	vio-supply = <&vreg_lvs1_1p8>;
  };
+ 
+ / {
 diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
-index 4b6c1a2..9e4d7c1 100644
+index 9123814..201b6af 100644
 --- a/drivers/media/i2c/Kconfig
 +++ b/drivers/media/i2c/Kconfig
 @@ -1033,6 +1033,16 @@ config VIDEO_LC898217XC
@@ -66,7 +46,7 @@ index 4b6c1a2..9e4d7c1 100644
  
  menu "Flash devices"
 diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
-index 2e5a8d1..7c9f4b2 100644
+index 2606b9d..222c21f 100644
 --- a/drivers/media/i2c/Makefile
 +++ b/drivers/media/i2c/Makefile
 @@ -72,6 +72,7 @@ obj-$(CONFIG_VIDEO_IR_I2C) += ir-kbd-i2c.o
@@ -79,10 +59,10 @@ index 2e5a8d1..7c9f4b2 100644
  obj-$(CONFIG_VIDEO_LT6911UXE) += lt6911uxe.o
 diff --git a/drivers/media/i2c/lc898219xi.c b/drivers/media/i2c/lc898219xi.c
 new file mode 100644
-index 0000000..1111111
+index 0000000..231b4ab
 --- /dev/null
 +++ b/drivers/media/i2c/lc898219xi.c
-@@ -0,0 +1,286 @@
+@@ -0,0 +1,348 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * ON Semiconductor LC898219XI closed-loop VCM driver
