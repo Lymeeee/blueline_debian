@@ -111,6 +111,12 @@ jobs:
           git -C work/denial-src/phonewave fetch --depth=1 origin "${PHONEWAVE_REV}"
           git -C work/denial-src/phonewave checkout FETCH_HEAD
 
+          for p in packaging/denial-apps/patches/*.patch; do
+            [ -f "${p}" ] || continue
+            echo "==> Applying ${p}..."
+            git -C work/denial-src/phonewave apply "${PWD}/${p}"
+          done
+
       - name: Build blueline-apps, Denial phone apps, and Phonewave services
         if: ${{ steps.apps-out-cache.outputs.cache-hit != 'true' }}
         run: |
@@ -121,6 +127,8 @@ jobs:
           cargo build --release --manifest-path apps/blueline-apps/Cargo.toml
           cargo build --release --locked --manifest-path work/denial-src/denial-apps/Cargo.toml \
             -p calls -p camera -p messages -p sensors
+
+          cargo test --locked --manifest-path work/denial-src/phonewave/services/sensors/steinerd/Cargo.toml
 
           for svc in services/modem/dmail services/camera/braun services/sensors/steinerd services/audio/callaudio; do
             echo "==> Building Phonewave ${svc}..."

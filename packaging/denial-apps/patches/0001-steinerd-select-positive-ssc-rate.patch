@@ -1,0 +1,85 @@
+diff --git a/services/sensors/steinerd/src/daemon.rs b/services/sensors/steinerd/src/daemon.rs
+index 96cdb06..8e98c10 100644
+--- a/services/sensors/steinerd/src/daemon.rs
++++ b/services/sensors/steinerd/src/daemon.rs
+@@ -175,6 +175,10 @@ const HEADING_NS: u64 = NS / 20;
+ /// the core streams the physical sensor's rate to every client, 100 Hz or
+ /// more while the rotation vector runs.
+ const MOTION_NS: u64 = NS / 30;
++/// Preferred minimum sampling rate (Hz) for continuous SSC sensors.
++/// Matches the 20-30 Hz D-Bus publication caps while skipping 0.0 Hz idle
++/// placeholders advertised by drivers such as BMI160 and LIS2MDL.
++const MIN_SSC_RATE_HZ: f32 = 20.0;
+ 
+ /// The sensor core's timestamp, DSP clock ticks at 19.2 MHz, in ns.
+ fn ssc_ns(ticks: u64) -> u64 {
+@@ -215,14 +219,25 @@ struct Sensor {
+ }
+ 
+ impl Sensor {
+-    /// How to start it on the sensor core: `None` on change, else the
+-    /// lowest rate it offers.
++    /// How to start it on the sensor core: `None` on change, else the lowest
++    /// positive rate at least `MIN_SSC_RATE_HZ` (falling back to the highest
++    /// positive rate when the sensor only offers slower ones).
+     fn rate(&self) -> Option<f32> {
+         let attrs = self.attrs.as_ref()?;
+         if attrs.on_change() {
+             return None;
+         }
+-        attrs.rates().into_iter().reduce(f32::min)
++        let rates: Vec<f32> = attrs
++            .rates()
++            .into_iter()
++            .filter(|r| r.is_finite() && *r > 0.0)
++            .collect();
++        rates
++            .iter()
++            .copied()
++            .filter(|&r| r >= MIN_SSC_RATE_HZ)
++            .reduce(f32::min)
++            .or_else(|| rates.into_iter().reduce(f32::max))
+     }
+ 
+     /// The hub knows it.
+@@ -1414,4 +1429,40 @@ mod tests {
+         assert_eq!(state.replies.len(), 1);
+         drop(waiting);
+     }
++
++    #[test]
++    fn ssc_rate_skips_zero_and_picks_target_minimum() {
++        use super::Sensor;
++        use crate::ssc::{AttrValue, Attributes, attr};
++
++        let sensor_with = |rates: &[f32], on_change: bool| {
++            let mut entries = vec![(
++                attr::RATES,
++                rates.iter().copied().map(AttrValue::Float).collect(),
++            )];
++            if on_change {
++                entries.push((attr::STREAM_TYPE, vec![AttrValue::Int(1)]));
++            }
++            Sensor {
++                attrs: Some(Attributes(entries)),
++                ..Sensor::default()
++            }
++        };
++
++        assert_eq!(
++            sensor_with(&[0.0, 12.5, 25.0, 50.0, 100.0, 200.0, 400.0], false).rate(),
++            Some(25.0)
++        );
++        assert_eq!(
++            sensor_with(&[0.0, 25.0, 50.0, 100.0], false).rate(),
++            Some(25.0)
++        );
++        assert_eq!(
++            sensor_with(&[0.0, 10.0, 20.0, 50.0, 100.0], false).rate(),
++            Some(20.0)
++        );
++        assert_eq!(sensor_with(&[10.0], false).rate(), Some(10.0));
++        assert_eq!(sensor_with(&[0.0], false).rate(), None);
++        assert_eq!(sensor_with(&[10.0], true).rate(), None);
++    }
+ }
