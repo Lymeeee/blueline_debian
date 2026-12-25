@@ -6,12 +6,7 @@ Before=denial.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-# Silver little cores (policy0): lazy on small background ripples (4ms)
-ExecStart=/bin/sh -c 'echo schedutil > /sys/devices/system/cpu/cpufreq/policy0/scaling_governor; echo 4000 > /sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us'
-# Gold big cores (policy4): aggressive ramp-up as soon as load hits big cores (0.5ms)
-ExecStart=/bin/sh -c 'echo schedutil > /sys/devices/system/cpu/cpufreq/policy4/scaling_governor; echo 500 > /sys/devices/system/cpu/cpufreq/policy4/schedutil/rate_limit_us'
-# Adreno 630 GPU: 16ms polling (1 frame @ 60Hz) + allow 'render' group (deniald) to raise min_freq floor
-ExecStart=/bin/sh -c 'if [ -d /sys/class/devfreq/5000000.gpu ]; then echo 16 > /sys/class/devfreq/5000000.gpu/polling_interval; chgrp render /sys/class/devfreq/5000000.gpu/min_freq; chmod 0664 /sys/class/devfreq/5000000.gpu/min_freq; fi'
+ExecStart=/usr/local/sbin/blueline-sched-tune.sh
 
 [Install]
 WantedBy=multi-user.target

@@ -17,6 +17,7 @@ cp -a "${SCRIPT_DIR}/overlay/." "${PKG_DIR}/"
 chmod 755 \
   "${PKG_DIR}/usr/local/sbin/blueline-color-init.sh" \
   "${PKG_DIR}/usr/local/sbin/blueline-ota-apply" \
+  "${PKG_DIR}/usr/local/sbin/blueline-sched-tune.sh" \
   "${PKG_DIR}/usr/local/sbin/blueline-usb-gadget.sh" \
   "${PKG_DIR}/usr/local/sbin/blueline-wifi-fix.sh" \
   "${PKG_DIR}/usr/lib/systemd/system-sleep/blueline-resume.sh" \
@@ -48,6 +49,9 @@ if [ -d /run/systemd/system ]; then
   systemctl enable blueline-usb-gadget.service || true
   systemctl enable blueline-camera-fix.service || true
   systemctl enable blueline-wifi-fix.service || true
+  systemctl enable blueline-sched-tune.service || true
+  sysctl -p /etc/sysctl.d/90-blueline-sched.conf 2>/dev/null || true
+  systemctl restart blueline-sched-tune.service || true
 fi
 /usr/local/sbin/blueline-color-init.sh || true
 EOF

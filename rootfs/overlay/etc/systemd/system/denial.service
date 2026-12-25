@@ -16,6 +16,9 @@ ExecStartPost=+/usr/bin/chvt 7
 User=debian
 PAMName=login
 WorkingDirectory=~
+LimitRTPRIO=95
+LimitNICE=-20
+LimitRTTIME=infinity
 Restart=always
 RestartSec=3s
 
