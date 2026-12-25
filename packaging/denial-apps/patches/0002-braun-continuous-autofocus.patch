@@ -1,0 +1,479 @@
+diff --git a/services/camera/braun/src/session.rs b/services/camera/braun/src/session.rs
+index 2b642ae..0557921 100644
+--- a/services/camera/braun/src/session.rs
++++ b/services/camera/braun/src/session.rs
+@@ -27,12 +27,19 @@ const AE_EVERY: usize = 3;
+ /// The burst, relative to the exposure auto exposure chose: a group longer
+ /// for the shadows, a shorter one, and a much shorter one for the lights.
+ const BRACKET: [(f32, usize); 3] = [(2.0, 8), (0.25, 4), (1.0 / 16.0, 4)];
+-/// The focus sweep: coarse over the whole travel, then fine around the
+-/// best coarse position. The steps are for a travel of `TRAVEL` positions
+-/// and scale with the lens's.
+-const COARSE: u32 = 80;
+-const FINE: u32 = 16;
++/// Contrast-detection continuous autofocus parameters (ported from tab-s9
++/// libcamera soft-IPA CAF, scaled to the lens travel).
+ const TRAVEL: u32 = 1023;
++const AF_COARSE_POINTS: [u32; 7] = [128, 256, 384, 512, 640, 768, 896];
++const AF_FINE_STEP: u32 = 48;
++const AF_PROBE_STEP: u32 = 48;
++/// Require ~0.4 s (at 30 fps) of consistently lower contrast before rescanning.
++const AF_DROP_FRAMES: u32 = 12;
++/// Retry an uncertain/flat scan after ~2 s, with a bounded budget.
++const AF_RETRY_FRAMES: u32 = 60;
++const AF_MAX_FAILED_SCANS: u32 = 3;
++/// Periodically probe nearby focus every ~6 s without a full-range hunt.
++const AF_PROBE_FRAMES: u32 = 180;
+ /// Preview slots: one being written, one with the client, one spare.
+ const SLOTS: usize = 3;
+ 
+@@ -135,36 +142,233 @@ pub fn start(socket: OwnedFd) -> std::io::Result<()> {
+         .map(drop)
+ }
+ 
+-struct Sweep {
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum AfPhase {
++    Coarse,
++    Fine,
++    Probe,
++    Locked,
++}
++
++struct Autofocus {
+     x: f32,
+     y: f32,
+-    positions: Vec<u32>,
+-    next: usize,
+-    /// Frames to skip before the next measurement.
+-    wait: usize,
+-    scores: Vec<(u32, f32)>,
+-    fine: bool,
+     travel: RangeInclusive<u32>,
+-    coarse_step: u32,
+-    fine_step: u32,
++    phase: AfPhase,
++    focused: bool,
++    positions: Vec<u32>,
++    index: usize,
++    /// Frames to skip before the next sharpness measurement while the lens settles.
++    settle: u32,
++    locked_frames: u32,
++    drop_frames: u32,
++    pos: u32,
++    best_pos: u32,
++    best_score: f32,
++    locked_score: f32,
++    probe_pos: u32,
++    probe_score: f32,
++    min_score: f32,
++    failed_scans: u32,
+ }
+ 
+-impl Sweep {
+-    fn coarse(x: f32, y: f32, lens: &Lens) -> Self {
+-        let span = lens.travel.end() - lens.travel.start();
+-        let coarse_step = (COARSE * span / TRAVEL).max(1);
+-        Self {
++impl Autofocus {
++    fn new(x: f32, y: f32, lens: &Lens) -> Self {
++        let mut af = Self {
+             x,
+             y,
+-            positions: lens.travel.clone().step_by(coarse_step as usize).collect(),
+-            next: 0,
+-            wait: 0,
+-            scores: Vec::new(),
+-            fine: false,
+             travel: lens.travel.clone(),
+-            coarse_step,
+-            fine_step: (FINE * span / TRAVEL).max(1),
++            phase: AfPhase::Coarse,
++            focused: false,
++            positions: Vec::new(),
++            index: 0,
++            settle: 1,
++            locked_frames: 0,
++            drop_frames: 0,
++            pos: lens.start,
++            best_pos: lens.start,
++            best_score: 0.0,
++            locked_score: 0.0,
++            probe_pos: lens.start,
++            probe_score: 0.0,
++            min_score: f32::INFINITY,
++            failed_scans: 0,
++        };
++        af.start_scan(false);
++        af
++    }
++
++    fn position(&self) -> u32 {
++        self.pos
++    }
++
++    fn scale_pos(&self, p: u32) -> u32 {
++        let min = *self.travel.start();
++        let span = self.travel.end().saturating_sub(min);
++        min + ((u64::from(p) * u64::from(span)) / u64::from(TRAVEL)) as u32
++    }
++
++    fn scaled_step(&self, step: u32) -> u32 {
++        let span = self.travel.end().saturating_sub(*self.travel.start());
++        (((u64::from(step) * u64::from(span)) / u64::from(TRAVEL)) as u32).max(1)
++    }
++
++    fn start_scan(&mut self, retry: bool) {
++        if !retry {
++            self.failed_scans = 0;
++        }
++        self.phase = AfPhase::Coarse;
++        self.positions = AF_COARSE_POINTS
++            .into_iter()
++            .map(|p| self.scale_pos(p))
++            .collect();
++        self.index = 0;
++        self.settle = 1;
++        self.locked_frames = 0;
++        self.drop_frames = 0;
++        self.best_pos = self.scale_pos(512);
++        self.best_score = 0.0;
++        self.min_score = f32::INFINITY;
++    }
++
++    fn focus_at(&mut self, x: f32, y: f32) {
++        self.x = x;
++        self.y = y;
++        self.start_scan(false);
++    }
++
++    fn on_exposure_change(&mut self) {
++        self.drop_frames = 0;
++    }
++
++    /// Processes one preview frame's sharpness score; returns the next lens
++    /// position whenever the actuator should move.
++    fn step(&mut self, raw_score: f32) -> Option<u32> {
++        let score = if raw_score.is_finite() {
++            raw_score.max(0.0)
++        } else {
++            0.0
++        };
++
++        if self.phase == AfPhase::Locked {
++            if self.settle > 0 {
++                self.settle -= 1;
++                return None;
++            }
++            self.locked_frames += 1;
++            // Only a sustained contrast drop means focus was lost. A rise is
++            // normal while AE brightens the scene and must not trigger a rescan.
++            if self.locked_score > 0.0 && score * 4.0 < self.locked_score * 3.0 {
++                self.drop_frames += 1;
++            } else {
++                self.drop_frames = 0;
++            }
++
++            if !self.focused
++                && self.locked_frames >= AF_RETRY_FRAMES
++                && self.failed_scans < AF_MAX_FAILED_SCANS
++            {
++                self.start_scan(true);
++            } else if self.drop_frames >= AF_DROP_FRAMES {
++                self.start_scan(false);
++            } else if self.locked_frames >= AF_PROBE_FRAMES {
++                let min = *self.travel.start();
++                let max = *self.travel.end();
++                let step = self.scaled_step(AF_PROBE_STEP);
++                self.phase = AfPhase::Probe;
++                self.probe_pos = self.pos;
++                self.positions = vec![
++                    self.pos,
++                    self.pos.saturating_sub(step).max(min),
++                    self.pos.saturating_add(step).min(max),
++                ];
++                self.index = 0;
++                self.best_score = 0.0;
++                self.best_pos = self.pos;
++            } else {
++                return None;
++            }
++        }
++
++        if self.settle > 0 {
++            self.settle -= 1;
++            let target = self.positions[self.index];
++            if self.pos != target {
++                self.pos = target;
++                self.settle = 1;
++                return Some(self.pos);
++            }
++            return None;
++        }
++
++        if self.phase == AfPhase::Probe && self.index == 0 {
++            self.probe_score = score;
++        }
++        if self.phase != AfPhase::Probe {
++            self.min_score = self.min_score.min(score);
++        }
++
++        if score > self.best_score {
++            self.best_score = score;
++            self.best_pos = self.pos;
++        }
++
++        self.index += 1;
++        if self.index < self.positions.len() {
++            self.settle = 1;
++            self.pos = self.positions[self.index];
++            return Some(self.pos);
++        }
++
++        if self.phase == AfPhase::Probe {
++            if self.best_score > self.probe_score + self.probe_score / 10.0 {
++                self.start_scan(false);
++                let target = self.positions[0];
++                if self.pos != target {
++                    self.pos = target;
++                    self.settle = 1;
++                    return Some(self.pos);
++                }
++                return None;
++            }
++            // No clear improvement: retain the original focus, not noise.
++            self.best_pos = self.probe_pos;
++            self.best_score = self.probe_score;
++        }
++
++        if self.phase == AfPhase::Coarse {
++            let min = *self.travel.start();
++            let max = *self.travel.end();
++            let step = i64::from(self.scaled_step(AF_FINE_STEP));
++            let center = i64::from(self.best_pos);
++            self.phase = AfPhase::Fine;
++            self.positions = (-2..=2)
++                .map(|i| (center + i * step).clamp(i64::from(min), i64::from(max)) as u32)
++                .collect();
++            self.index = 0;
++            self.best_score = 0.0;
++            self.settle = 1;
++            self.pos = self.positions[0];
++            return Some(self.pos);
+         }
++
++        // A nearly flat contrast curve is not evidence of optical focus.
++        let focused = if self.phase == AfPhase::Probe {
++            self.focused
++        } else {
++            self.min_score.is_finite() && self.best_score > self.min_score + self.min_score / 12.0
++        };
++        if self.phase != AfPhase::Probe && !focused {
++            self.failed_scans += 1;
++        }
++        self.phase = AfPhase::Locked;
++        self.focused = focused;
++        self.locked_score = self.best_score;
++        self.locked_frames = 0;
++        self.drop_frames = 0;
++        self.pos = self.best_pos;
++        self.settle = 1;
++        Some(self.pos)
+     }
+ }
+ 
+@@ -267,12 +471,13 @@ impl Session {
+             .expose(exposure.lines, exposure.gain)
+             .map_err(failed)?;
+         let mut rendering = Rendering::neutral(&camera.colour);
+-        let mut sweep = camera
++        let mut af = camera
+             .lens
+             .as_ref()
+-            .map(|lens| Sweep::coarse(0.5, 0.5, lens));
+-        let mut focus = camera.lens.as_ref().map_or(0, |lens| lens.start);
+-        device.focus(focus).map_err(failed)?;
++            .map(|lens| Autofocus::new(0.5, 0.5, lens));
++        device
++            .focus(af.as_ref().map_or(0, Autofocus::position))
++            .map_err(failed)?;
+ 
+         let slot_bytes = isp::largest_preview(&camera);
+         let mut shared = Shared::create(SLOTS * slot_bytes).map_err(failed)?;
+@@ -311,8 +516,8 @@ impl Session {
+                     Request::Close => return Ok(Stop::Close),
+                     Request::Zoom(zoom) => self.zoom = zoom,
+                     Request::Focus(x, y) => {
+-                        if let Some(lens) = &camera.lens {
+-                            sweep = Some(Sweep::coarse(x, y, lens));
++                        if let Some(af) = &mut af {
++                            af.focus_at(x, y);
+                         }
+                     }
+                     Request::Release(slot) => {
+@@ -386,13 +591,17 @@ impl Session {
+                 device
+                     .expose(exposure.lines, exposure.gain)
+                     .map_err(failed)?;
++                if let Some(af) = &mut af {
++                    af.on_exposure_change();
++                }
+                 since_exposure = 0;
+             }
+             isp::balance(&stats, &mut rendering, &camera.colour, exposure.digital);
+-            if let Some(active) = &mut sweep
+-                && step_sweep(active, bgra, pw, ph, &device, &mut focus).map_err(failed)?
+-            {
+-                sweep = None;
++            if let Some(af) = &mut af {
++                let score = isp::sharpness_slice(bgra, pw, ph, af.x, af.y);
++                if let Some(pos) = af.step(score) {
++                    device.focus(pos).map_err(failed)?;
++                }
+             }
+             // A client still reading every slot misses this frame.
+             if let Some(slot) = held.iter().position(|held| !held)
+@@ -464,57 +673,6 @@ impl Session {
+     }
+ }
+ 
+-/// Measures the frame for the sweep and moves the lens on; true once the
+-/// lens is at the sharpest position found.
+-fn step_sweep(
+-    sweep: &mut Sweep,
+-    bgra: &[u8],
+-    width: usize,
+-    height: usize,
+-    device: &Device,
+-    focus: &mut u32,
+-) -> std::io::Result<bool> {
+-    if sweep.wait > 0 {
+-        sweep.wait -= 1;
+-        return Ok(false);
+-    }
+-    if sweep.next > 0 {
+-        let at = sweep.positions[sweep.next - 1];
+-        sweep.scores.push((
+-            at,
+-            isp::sharpness_slice(bgra, width, height, sweep.x, sweep.y),
+-        ));
+-    }
+-    if sweep.next == sweep.positions.len() {
+-        let best = sweep
+-            .scores
+-            .iter()
+-            .fold((sweep.positions[0], f32::MIN), |a, &b| {
+-                if b.1 > a.1 { b } else { a }
+-            })
+-            .0;
+-        if sweep.fine {
+-            *focus = best;
+-            device.focus(best)?;
+-            return Ok(true);
+-        }
+-        sweep.fine = true;
+-        let start = best
+-            .saturating_sub(sweep.coarse_step / 2)
+-            .max(*sweep.travel.start());
+-        let end = (best + sweep.coarse_step / 2).min(*sweep.travel.end());
+-        sweep.positions = (start..=end).step_by(sweep.fine_step as usize).collect();
+-        sweep.scores.clear();
+-        sweep.next = 0;
+-    }
+-    let at = sweep.positions[sweep.next];
+-    device.focus(at)?;
+-    sweep.next += 1;
+-    // The frame being exposed while the lens moves is soft; measure the next.
+-    sweep.wait = 1;
+-    Ok(false)
+-}
+-
+ /// Takes the bracketed burst around `exposure`.
+ fn burst(device: &mut Device, exposure: Exposure) -> std::io::Result<Vec<Group>> {
+     let camera = device.camera.clone();
+@@ -571,3 +729,85 @@ fn keep_raw(
+     );
+     notes.write_all(text.as_bytes())
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::{AF_DROP_FRAMES, AF_PROBE_FRAMES, AfPhase, Autofocus};
++    use crate::camera::Lens;
++
++    fn test_lens() -> Lens {
++        Lens {
++            entity: "lc898219xi".into(),
++            travel: 0..=1023,
++            start: 512,
++        }
++    }
++
++    fn peak_score(pos: u32, peak: f32) -> f32 {
++        let d = (pos as f32 - peak) / 140.0;
++        10.0 + 90.0 / (1.0 + d * d)
++    }
++
++    #[test]
++    fn caf_converges_to_peak_and_tracks_scene_change() {
++        let mut af = Autofocus::new(0.5, 0.5, &test_lens());
++        let mut target = 300.0;
++
++        for _ in 0..80 {
++            let s = peak_score(af.position(), target);
++            af.step(s);
++            if af.phase == AfPhase::Locked {
++                break;
++            }
++        }
++        assert_eq!(af.phase, AfPhase::Locked);
++        assert!(af.focused);
++        assert!(
++            (af.position() as i32 - 300).abs() <= 48,
++            "locked at {}",
++            af.position()
++        );
++
++        // Scene moves to a new focus distance -> sustained contrast drop rescans
++        target = 750.0;
++        for _ in 0..(AF_DROP_FRAMES + 5) {
++            let s = peak_score(af.position(), target);
++            af.step(s);
++        }
++        assert_eq!(af.phase, AfPhase::Coarse);
++
++        for _ in 0..80 {
++            let s = peak_score(af.position(), target);
++            af.step(s);
++            if af.phase == AfPhase::Locked {
++                break;
++            }
++        }
++        assert_eq!(af.phase, AfPhase::Locked);
++        assert!(af.focused);
++        assert!(
++            (af.position() as i32 - 750).abs() <= 48,
++            "re-locked at {}",
++            af.position()
++        );
++    }
++
++    #[test]
++    fn caf_probe_retains_focus_when_scene_unchanged() {
++        let mut af = Autofocus::new(0.5, 0.5, &test_lens());
++        for _ in 0..80 {
++            let s = peak_score(af.position(), 512.0);
++            af.step(s);
++            if af.phase == AfPhase::Locked {
++                break;
++            }
++        }
++        let locked_pos = af.position();
++        for _ in 0..(AF_PROBE_FRAMES + 15) {
++            let s = peak_score(af.position(), 512.0);
++            af.step(s);
++        }
++        assert_eq!(af.phase, AfPhase::Locked);
++        assert_eq!(af.position(), locked_pos);
++    }
++}

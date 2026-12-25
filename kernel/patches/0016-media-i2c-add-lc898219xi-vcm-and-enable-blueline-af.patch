@@ -1,0 +1,433 @@
+From: Lyme <lyme@blueline>
+Subject: [PATCH] media: i2c: add LC898219XI VCM driver and enable Pixel 3 rear autofocus
+
+Google Pixel 3 (blueline) uses an ON Semiconductor LC898219XI closed-loop
+Hall-effect VCM actuator at cci_i2c0 0x72 for the rear IMX363 camera.
+Previously patch 0006 deleted `lens-focus` from `camera@1a` because no
+driver matched `onnn,lc898219xi`, leaving rear autofocus completely disabled.
+
+Add the `lc898219xi` V4L2 lens subdevice driver:
+- Enables both `vdd` (rear_cam_avdd 2.8V) and `vio` (vreg_lvs1_1p8 1.8V) rails.
+- Verifies chip ID (0xF0 == 0xA5), runs the standby release & EEPROM load
+  sequence (0xE0 = 0x01, poll 0xB3 & 0xE0 == 0), and enables closed-loop
+  servo (0x8C = 0xE9).
+- Maps V4L2_CID_FOCUS_ABSOLUTE (0..1023, default 512) linearly across the
+  measured Pixel 3 linear Hall travel (-512..+640 in 12-bit two's complement
+  at register 0x84).
+- Holds runtime PM active across subdev open/close so the lens stays powered
+  and holds focus while streaming, and autosuspends 1s after close.
+
+Restore `lens-focus` on Pixel 3's rear IMX363 and provide `vio-supply` on
+`&rear_cam_vcm`.
+
+---
+ arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts |   7 +-
+ drivers/media/i2c/Kconfig                           |  10 +
+ drivers/media/i2c/Makefile                          |   1 +
+ drivers/media/i2c/lc898219xi.c                      | 286 ++++++++++++++++++++
+ 4 files changed, 299 insertions(+), 5 deletions(-)
+ create mode 100644 drivers/media/i2c/lc898219xi.c
+
+diff --git a/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts b/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
+index 8524d72..9a7c311 100644
+--- a/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
++++ b/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
+@@ -188,9 +188,7 @@
+ &framebuffer0 {
+ 	status = "disabled";
+ };
+ 
+-&cci_i2c0 {
+-	camera@1a {
+-		/delete-property/ lens-focus;
+-	};
++&rear_cam_vcm {
++	vio-supply = <&vreg_lvs1_1p8>;
+ };
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index 4b6c1a2..9e4d7c1 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -1033,6 +1033,16 @@ config VIDEO_LC898217XC
+ 	  capability. This is designed for linear control of
+ 	  voice coil motors, controlled via I2C serial interface.
+ 
++config VIDEO_LC898219XI
++	tristate "LC898219XI lens voice coil support"
++	select V4L2_CCI_I2C
++	help
++	  This is a driver for the ON Semiconductor LC898219XI camera lens
++	  closed-loop Hall-effect voice coil motor controller.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called lc898219xi.
++
+ endif
+ 
+ menu "Flash devices"
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index 2e5a8d1..7c9f4b2 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -72,6 +72,7 @@ obj-$(CONFIG_VIDEO_IR_I2C) += ir-kbd-i2c.o
+ obj-$(CONFIG_VIDEO_ISL7998X) += isl7998x.o
+ obj-$(CONFIG_VIDEO_KS0127) += ks0127.o
+ obj-$(CONFIG_VIDEO_LC898217XC) += lc898217xc.o
++obj-$(CONFIG_VIDEO_LC898219XI) += lc898219xi.o
+ obj-$(CONFIG_VIDEO_LM3560) += lm3560.o
+ obj-$(CONFIG_VIDEO_LM3646) += lm3646.o
+ obj-$(CONFIG_VIDEO_LT6911UXE) += lt6911uxe.o
+diff --git a/drivers/media/i2c/lc898219xi.c b/drivers/media/i2c/lc898219xi.c
+new file mode 100644
+index 0000000..1111111
+--- /dev/null
++++ b/drivers/media/i2c/lc898219xi.c
+@@ -0,0 +1,286 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * ON Semiconductor LC898219XI closed-loop VCM driver
++ *
++ * Based on LC898217XC / LC898219XI drivers by Vasiliy Doylov and
++ * Frieder Hannenheim, adapted for Google Pixel 3 (blueline) linear
++ * Hall travel and runtime PM lifecycle.
++ */
++
++#include <linux/delay.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/pm_runtime.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++#include <media/v4l2-async.h>
++#include <media/v4l2-cci.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-device.h>
++#include <media/v4l2-event.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-subdev.h>
++
++#define LC898219XI_NAME			"lc898219xi"
++#define LC898219XI_MIN_FOCUS_POS	0
++#define LC898219XI_MAX_FOCUS_POS	1023
++#define LC898219XI_DEF_FOCUS_POS	512
++#define LC898219XI_FOCUS_STEPS		1
++
++/* Measured linear Hall-effect target range in 12-bit signed register units */
++#define LC898219XI_DAC_MIN		(-512)
++#define LC898219XI_DAC_MAX		640
++
++#define LC898219XI_REG_DAC		CCI_REG16(0x84)
++#define LC898219XI_REG_SERVO_CTRL	CCI_REG8(0x8c)
++#define LC898219XI_REG_STATUS		CCI_REG8(0xb3)
++#define LC898219XI_REG_WAKE		CCI_REG8(0xe0)
++#define LC898219XI_REG_CHIP_ID		CCI_REG8(0xf0)
++
++#define LC898219XI_CHIP_ID		0xa5
++#define LC898219XI_WAKE_CMD		0x01
++#define LC898219XI_STATUS_BUSY_MASK	0xe0
++#define LC898219XI_SERVO_ENABLE		0xe9
++
++static const char *const lc898219xi_supply_names[] = {
++	"vdd",
++	"vio",
++};
++
++struct lc898219xi {
++	struct regulator_bulk_data supplies[ARRAY_SIZE(lc898219xi_supply_names)];
++	struct v4l2_ctrl_handler ctrls;
++	struct v4l2_subdev sd;
++	struct regmap *regmap;
++};
++
++static inline struct lc898219xi *sd_to_lc898219xi(struct v4l2_subdev *subdev)
++{
++	return container_of(subdev, struct lc898219xi, sd);
++}
++
++static int lc898219xi_set_dac(struct lc898219xi *lc898219xi, u16 val)
++{
++	struct i2c_client *client = v4l2_get_subdevdata(&lc898219xi->sd);
++	s32 target;
++	u16 reg_val;
++	int ret;
++
++	target = LC898219XI_DAC_MIN +
++		 ((s32)val * (LC898219XI_DAC_MAX - LC898219XI_DAC_MIN)) /
++		 LC898219XI_MAX_FOCUS_POS;
++	reg_val = (u16)target & 0x0fff;
++
++	ret = cci_write(lc898219xi->regmap, LC898219XI_REG_DAC, reg_val, NULL);
++	if (ret)
++		dev_err(&client->dev, "failed to set DAC (%d -> 0x%04x): %d\n",
++			val, reg_val, ret);
++
++	return ret;
++}
++
++static int lc898219xi_power_on(struct lc898219xi *lc898219xi)
++{
++	struct i2c_client *client = v4l2_get_subdevdata(&lc898219xi->sd);
++	u64 val = 0;
++	int retry;
++	int ret;
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(lc898219xi_supply_names),
++				    lc898219xi->supplies);
++	if (ret < 0) {
++		dev_err(&client->dev, "failed to enable regulators: %d\n", ret);
++		return ret;
++	}
++
++	usleep_range(8000, 10000);
++
++	ret = cci_read(lc898219xi->regmap, LC898219XI_REG_CHIP_ID, &val, NULL);
++	if (ret || val != LC898219XI_CHIP_ID) {
++		dev_err(&client->dev, "unexpected chip ID: 0x%llx (ret=%d)\n",
++			val, ret);
++		ret = ret ? ret : -EIO;
++		goto err_disable;
++	}
++
++	usleep_range(1000, 1500);
++
++	ret = cci_write(lc898219xi->regmap, LC898219XI_REG_WAKE,
++			LC898219XI_WAKE_CMD, NULL);
++	if (ret)
++		goto err_disable;
++
++	usleep_range(8000, 10000);
++
++	for (retry = 0; retry < 20; retry++) {
++		ret = cci_read(lc898219xi->regmap, LC898219XI_REG_STATUS,
++			       &val, NULL);
++		if (ret)
++			goto err_disable;
++		if ((val & LC898219XI_STATUS_BUSY_MASK) == 0)
++			break;
++		usleep_range(1000, 2000);
++	}
++
++	if (retry >= 20) {
++		dev_err(&client->dev, "wakeup check timed out (0xB3=0x%llx)\n",
++			val);
++		ret = -ETIMEDOUT;
++		goto err_disable;
++	}
++
++	ret = cci_write(lc898219xi->regmap, LC898219XI_REG_SERVO_CTRL,
++			LC898219XI_SERVO_ENABLE, NULL);
++	if (ret)
++		goto err_disable;
++
++	return 0;
++
++err_disable:
++	regulator_bulk_disable(ARRAY_SIZE(lc898219xi_supply_names),
++			       lc898219xi->supplies);
++	return ret;
++}
++
++static int lc898219xi_power_off(struct lc898219xi *lc898219xi)
++{
++	regulator_bulk_disable(ARRAY_SIZE(lc898219xi_supply_names),
++			       lc898219xi->supplies);
++	return 0;
++}
++
++static int __maybe_unused lc898219xi_runtime_suspend(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct lc898219xi *lc898219xi = sd_to_lc898219xi(sd);
++
++	return lc898219xi_power_off(lc898219xi);
++}
++
++static int __maybe_unused lc898219xi_runtime_resume(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct lc898219xi *lc898219xi = sd_to_lc898219xi(sd);
++	int ret;
++
++	ret = lc898219xi_power_on(lc898219xi);
++	if (ret < 0)
++		return ret;
++
++	return __v4l2_ctrl_handler_setup(&lc898219xi->ctrls);
++}
++
++static int lc898219xi_set_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct lc898219xi *lc898219xi = container_of(ctrl->handler,
++						     struct lc898219xi, ctrls);
++
++	if (pm_runtime_status_suspended(lc898219xi->sd.dev))
++		return 0;
++
++	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)
++		return lc898219xi_set_dac(lc898219xi, ctrl->val);
++
++	return 0;
++}
++
++static const struct v4l2_ctrl_ops lc898219xi_ctrl_ops = {
++	.s_ctrl = lc898219xi_set_ctrl,
++};
++
++static int lc898219xi_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
++{
++	return pm_runtime_resume_and_get(sd->dev);
++}
++
++static int lc898219xi_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
++{
++	pm_runtime_put_autosuspend(sd->dev);
++	return 0;
++}
++
++static const struct v4l2_subdev_internal_ops lc898219xi_int_ops = {
++	.open = lc898219xi_open,
++	.close = lc898219xi_close,
++};
++
++static const struct v4l2_subdev_core_ops lc898219xi_core_ops = {
++	.log_status = v4l2_ctrl_subdev_log_status,
++};
++
++static const struct v4l2_subdev_ops lc898219xi_ops = {
++	.core = &lc898219xi_core_ops,
++};
++
++static int lc898219xi_init_controls(struct lc898219xi *lc898219xi)
++{
++	struct v4l2_ctrl_handler *hdl = &lc898219xi->ctrls;
++
++	v4l2_ctrl_handler_init(hdl, 1);
++
++	v4l2_ctrl_new_std(hdl, &lc898219xi_ctrl_ops, V4L2_CID_FOCUS_ABSOLUTE,
++			  LC898219XI_MIN_FOCUS_POS, LC898219XI_MAX_FOCUS_POS,
++			  LC898219XI_FOCUS_STEPS, LC898219XI_DEF_FOCUS_POS);
++
++	if (hdl->error)
++		return hdl->error;
++
++	lc898219xi->sd.ctrl_handler = hdl;
++	return 0;
++}
++
++static int lc898219xi_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct lc898219xi *lc898219xi;
++	unsigned int i;
++	int ret;
++
++	lc898219xi = devm_kzalloc(dev, sizeof(*lc898219xi), GFP_KERNEL);
++	if (!lc898219xi)
++		return -ENOMEM;
++
++	lc898219xi->regmap = devm_cci_regmap_init_i2c(client, 8);
++	if (IS_ERR(lc898219xi->regmap))
++		return dev_err_probe(dev, PTR_ERR(lc898219xi->regmap),
++				     "failed to initialize CCI\n");
++
++	v4l2_i2c_subdev_init(&lc898219xi->sd, client, &lc898219xi_ops);
++
++	for (i = 0; i < ARRAY_SIZE(lc898219xi_supply_names); i++)
++		lc898219xi->supplies[i].supply = lc898219xi_supply_names[i];
++
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(lc898219xi_supply_names),
++				      lc898219xi->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to get regulators\n");
++
++	ret = lc898219xi_power_on(lc898219xi);
++	if (ret)
++		return dev_err_probe(dev, ret, "power on failed\n");
++
++	ret = lc898219xi_init_controls(lc898219xi);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to init v4l2 controls\n");
++		goto err_power_off;
++	}
++
++	lc898219xi->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	lc898219xi->sd.internal_ops = &lc898219xi_int_ops;
++
++	ret = media_entity_pads_init(&lc898219xi->sd.entity, 0, NULL);
++	if (ret < 0) {
++		dev_err_probe(dev, ret, "failed to init media entity pads\n");
++		goto err_free_handler;
++	}
++
++	lc898219xi->sd.entity.function = MEDIA_ENT_F_LENS;
++
++	pm_runtime_set_active(dev);
++	pm_runtime_get_noresume(dev);
++	pm_runtime_enable(dev);
++
++	ret = v4l2_async_register_subdev(&lc898219xi->sd);
++	if (ret < 0) {
++		dev_err_probe(dev, ret, "failed to register V4L2 subdev\n");
++		goto err_pm;
++	}
++
++	pm_runtime_set_autosuspend_delay(dev, 1000);
++	pm_runtime_use_autosuspend(dev);
++	pm_runtime_put_autosuspend(dev);
++
++	return 0;
++
++err_pm:
++	pm_runtime_disable(dev);
++	pm_runtime_put_noidle(dev);
++	media_entity_cleanup(&lc898219xi->sd.entity);
++err_free_handler:
++	v4l2_ctrl_handler_free(&lc898219xi->ctrls);
++err_power_off:
++	lc898219xi_power_off(lc898219xi);
++	return ret;
++}
++
++static void lc898219xi_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct lc898219xi *lc898219xi = sd_to_lc898219xi(sd);
++	struct device *dev = &client->dev;
++
++	v4l2_async_unregister_subdev(&lc898219xi->sd);
++	v4l2_ctrl_handler_free(&lc898219xi->ctrls);
++	media_entity_cleanup(&lc898219xi->sd.entity);
++
++	pm_runtime_disable(dev);
++	if (!pm_runtime_status_suspended(dev))
++		lc898219xi_power_off(lc898219xi);
++	pm_runtime_set_suspended(dev);
++}
++
++static const struct of_device_id lc898219xi_of_table[] = {
++	{ .compatible = "onnn,lc898219xi" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, lc898219xi_of_table);
++
++static const struct dev_pm_ops lc898219xi_pm_ops = {
++	SET_RUNTIME_PM_OPS(lc898219xi_runtime_suspend,
++			   lc898219xi_runtime_resume, NULL)
++	SET_SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
++				pm_runtime_force_resume)
++};
++
++static struct i2c_driver lc898219xi_i2c_driver = {
++	.driver = {
++		.name = LC898219XI_NAME,
++		.pm = &lc898219xi_pm_ops,
++		.of_match_table = lc898219xi_of_table,
++	},
++	.probe = lc898219xi_probe,
++	.remove = lc898219xi_remove,
++};
++module_i2c_driver(lc898219xi_i2c_driver);
++
++MODULE_AUTHOR("Frieder Hannenheim <git@fhannenheim.net>");
++MODULE_DESCRIPTION("ON Semiconductor LC898219XI VCM driver");
++MODULE_LICENSE("GPL");

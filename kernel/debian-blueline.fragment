@@ -57,3 +57,6 @@ CONFIG_PM_DEBUG=y
 
 # Bind 793000.rng (qcom,prng-ee) so gcc isn't held unsynced by it and provide HW entropy
 CONFIG_HW_RANDOM_QCOM=y
+
+# Pixel 3 rear camera (IMX363) closed-loop VCM autofocus actuator (LC898219XI)
+CONFIG_VIDEO_LC898219XI=m
