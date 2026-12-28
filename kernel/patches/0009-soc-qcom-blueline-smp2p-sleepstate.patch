@@ -25,11 +25,9 @@ diff --git a/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts b/arch/arm64/bo
 index 111111111111..222222222222 100644
 --- a/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
 +++ b/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
-@@ -192,5 +192,27 @@
- &cci_i2c0 {
- 	camera@1a {
- 		/delete-property/ lens-focus;
- 	};
+@@ -197,3 +197,25 @@
+ &rear_cam_vcm {
+ 	vio-supply = <&vreg_lvs1_1p8>;
  };
 +
 +/ {

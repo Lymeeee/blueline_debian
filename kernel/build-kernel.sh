@@ -27,7 +27,11 @@ if [ -d "${SCRIPT_DIR}/patches" ]; then
   shopt -s nullglob
   for p in "${SCRIPT_DIR}/patches/"*.patch; do
     echo "==> Applying patch: $(basename "${p}")"
-    patch -p1 --forward < "${p}"
+    if ! patch -p1 --forward < "${p}"; then
+      echo "ERROR: Patch failed: $(basename "${p}")" >&2
+      find . -name '*.rej' -exec sh -c 'echo "=== $1 ==="; cat "$1"' _ {} \;
+      exit 1
+    fi
   done
   shopt -u nullglob
 fi

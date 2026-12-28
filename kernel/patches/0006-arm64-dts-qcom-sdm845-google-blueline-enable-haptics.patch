@@ -8,7 +8,7 @@
  
  / {
  	model = "Google Pixel 3";
-@@ -91,3 +92,106 @@
+@@ -91,3 +92,110 @@
  &wifi {
  	qcom,calibration-variant = "Google_blueline";
  };
@@ -112,6 +112,10 @@
 +
 +&cci_i2c0 {
 +	camera@1a {
-+		/delete-property/ lens-focus;
++		rotation = <270>;
 +	};
++};
++
++&rear_cam_vcm {
++	vio-supply = <&vreg_lvs1_1p8>;
 +};

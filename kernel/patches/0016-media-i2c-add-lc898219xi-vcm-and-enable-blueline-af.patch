@@ -3,33 +3,11 @@ Subject: [PATCH] media: i2c: add LC898219XI VCM driver and enable Pixel 3 rear a
 
 Google Pixel 3 (blueline) uses an ON Semiconductor LC898219XI closed-loop
 Hall-effect VCM actuator at cci_i2c0 0x72 for the rear IMX363 camera.
-Restore `lens-focus` on Pixel 3's rear IMX363, fix its mounting `rotation`
-to `<270>` (counter-clockwise, matching IMX363's default HFLIP+VFLIP
-readout so frames are upright when turned 90 degrees clockwise), provide
-`vio-supply` on `&rear_cam_vcm`, and add the `lc898219xi` V4L2 lens
-subdevice driver.
+Add the `lc898219xi` V4L2 lens subdevice driver (DTS `lens-focus`,
+`rotation = <270>`, and `vio-supply` on `&rear_cam_vcm` are configured
+in `0006`).
 
 ---
-diff --git a/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts b/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
-index 3ba8824..820f69d 100644
---- a/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
-+++ b/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
-@@ -188,10 +188,14 @@
- 	status = "disabled";
- };
- 
- &cci_i2c0 {
- 	camera@1a {
--		/delete-property/ lens-focus;
-+		rotation = <270>;
- 	};
- };
- 
-+&rear_cam_vcm {
-+	vio-supply = <&vreg_lvs1_1p8>;
-+};
-+
- / {
 diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
 index 9123814..201b6af 100644
 --- a/drivers/media/i2c/Kconfig
@@ -55,14 +33,14 @@ diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
 index 2606b9d..222c21f 100644
 --- a/drivers/media/i2c/Makefile
 +++ b/drivers/media/i2c/Makefile
-@@ -72,6 +72,7 @@ obj-$(CONFIG_VIDEO_IR_I2C) += ir-kbd-i2c.o
- obj-$(CONFIG_VIDEO_ISL7998X) += isl7998x.o
- obj-$(CONFIG_VIDEO_KS0127) += ks0127.o
- obj-$(CONFIG_VIDEO_LC898217XC) += lc898217xc.o
-+obj-$(CONFIG_VIDEO_LC898219XI) += lc898219xi.o
+@@ -74,6 +74,7 @@ obj-$(CONFIG_VIDEO_KS0127) += ks0127.o
  obj-$(CONFIG_VIDEO_LM3560) += lm3560.o
  obj-$(CONFIG_VIDEO_LM3646) += lm3646.o
  obj-$(CONFIG_VIDEO_LT6911UXE) += lt6911uxe.o
++obj-$(CONFIG_VIDEO_LC898219XI) += lc898219xi.o
+ obj-$(CONFIG_VIDEO_M52790) += m52790.o
+ obj-$(CONFIG_VIDEO_MAX9271_LIB) += max9271.o
+ obj-$(CONFIG_VIDEO_MAX9286) += max9286.o
 diff --git a/drivers/media/i2c/lc898219xi.c b/drivers/media/i2c/lc898219xi.c
 new file mode 100644
 index 0000000..231b4ab
