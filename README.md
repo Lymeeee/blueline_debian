@@ -20,7 +20,7 @@
 | **音频** | ✅ 可用 | WCD9340 + 双 CS35L36 立体声外放（带 ALSA UCM2 配置）以及 DMIC0/3/4 录音；`extclk` 改用 active-only 的 `RPMH_LN_BB_CLK3_A`（配合 `0012` 补丁清零休眠态），且 `HiFi.conf` 在 `SectionVerb` 开启 `AIF1_CAP Mixer SLIM TX0` 避免开机丢失 `HiFi` profile |
 | **指纹** | ✅ 可用 | FPC1270，通过自建的 `qcom_qseecom_mobile.ko` + `tz-qsee-fingerprintd` 走 TrustZone（含 UFS RPMB listener 和 Keymaster4 HAT 鉴权） |
 | **线性马达** | ✅ 可用 | `i2c5` 上的 `cs40l20` |
-| **相机** | ✅ 可用 | 后摄 IMX363 + 双前摄 IMX355；开机由 `blueline-camera-fix.service` 重新 bind 避开 `MCLK2` 时序问题；通过补丁 `0016` 接入 `lc898219xi` 闭环 VCM 驱动支持后摄自动对焦，修正后摄 DTS `rotation = <270>` 倒置问题；集成 `braun`（含连续自动对焦 CAF 与 `/etc/braun/*.toml` 双前摄 `1.0x`/`0.7x` 角色配置）及原生 GPUI 相机应用，`libcamera` 同样可用 |
+| **相机** | ✅ 可用 | 后摄 IMX363 + 双前摄 IMX355；开机由 `blueline-camera-fix.service` 重新 bind 避开 `MCLK2` 时序问题；通过补丁 `0016` 接入 `lc898219xi` 闭环 VCM 驱动支持后摄自动对焦；集成 `braun`（含连续自动对焦 CAF、启动/开流清零传感器 `HFLIP`/`VFLIP` 以与 `libcamera` 及上游 `rotation = <90>` 对齐避免倒置与 `-EPIPE`，以及 `/etc/braun/*.toml` 双前摄 `1.0x`/`0.7x` 角色配置）与原生 GPUI 相机应用，`libcamera` 同样可用 |
 | **传感器 / SLPI** | ✅ 可用 | `hexagonrpcd` + `libssc` + `iio-sensor-proxy` 与 Phonewave `steinerd`（修复跳过 0 Hz SSC 档位、稳定 ≥20 Hz 连续采样）均已接通，加速度计/陀螺仪/磁力计/环境光/距离传感器工作正常；移掉无关传感器配置（`touch_gesture`/`max11261`/`sx932x`/`camera_vsync`）后 SLPI 深度睡眠恢复正常（~0.13 Hz / ~100%） |
 | **温控** | ✅ 可用 | 已补齐 6 路 PM8998 ADC 热敏分区（`xo` / `sdm-skin` / `quiet` / `pa` / `pmi` / `usbc`） |
 | **休眠 (`s2idle`)** | ✅ 可用 | 高通 PSCI 固件不提供 `deep` (S3)，系统走 `s2idle` + `CXSD`/`AOSD`。修完 UFS/GDSC/`clk-rpmh`/`MM1`/`ALC` 后，`7.43s` `s2idle` 实测 `qcom_stats` `cxsd` **91.8%**（`6.82s` / 24 次）、`aosd` **91.4%**（`6.79s` / 24 次），干净唤醒无看门狗 |

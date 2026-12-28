@@ -8,7 +8,7 @@
  
  / {
  	model = "Google Pixel 3";
-@@ -91,3 +92,110 @@
+@@ -91,3 +92,104 @@
  &wifi {
  	qcom,calibration-variant = "Google_blueline";
  };
@@ -108,12 +108,6 @@
 +
 +&framebuffer0 {
 +	status = "disabled";
-+};
-+
-+&cci_i2c0 {
-+	camera@1a {
-+		rotation = <270>;
-+	};
 +};
 +
 +&rear_cam_vcm {

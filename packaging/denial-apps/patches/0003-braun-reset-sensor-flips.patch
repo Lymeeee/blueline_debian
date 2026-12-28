@@ -1,0 +1,46 @@
+diff --git a/services/camera/braun/src/camera.rs b/services/camera/braun/src/camera.rs
+index 0000000..1111111 100644
+--- a/services/camera/braun/src/camera.rs
++++ b/services/camera/braun/src/camera.rs
+@@ -383,7 +383,15 @@ fn error(what: &'static str) -> impl Fn(std::io::Error) -> String {
+ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String> {
+     let node = entity.node.as_deref().ok_or("no device node")?;
+     let sensor = v4l2::open(node).map_err(error("opening"))?;
++    // Match libcamera by clearing sensor HFLIP/VFLIP before probing so sensors
++    // like IMX363 (whose driver defaults to HFLIP=1, VFLIP=1 with
++    // V4L2_CTRL_FLAG_MODIFY_LAYOUT) report their physical DT rotation and do
++    // not change Bayer order when wireplumber/libcamera runs later.
++    let _ = v4l2::set(&sensor, cid::HFLIP, 0);
++    let _ = v4l2::set(&sensor, cid::VFLIP, 0);
+     let format = v4l2::subdev_format(&sensor, 0).map_err(error("format"))?;
++    let _ = v4l2::set_subdev_format(&sensor, 0, format.width, format.height, format.code);
++    let format = v4l2::subdev_format(&sensor, 0).map_err(error("format"))?;
+     let bayer = Bayer::from_code(format.code)
+         .ok_or_else(|| format!("format 0x{:04x} is not 10-bit Bayer", format.code))?;
+     let exposure = v4l2::range(&sensor, cid::EXPOSURE).map_err(error("exposure"))?;
+diff --git a/services/camera/braun/src/device.rs b/services/camera/braun/src/device.rs
+index 0000000..1111111 100644
+--- a/services/camera/braun/src/device.rs
++++ b/services/camera/braun/src/device.rs
+@@ -79,6 +79,8 @@ impl Device {
+             )
+         };
+         let sensor = graph.node(&camera.entity)?;
++        let _ = v4l2::set(&sensor, cid::HFLIP, 0);
++        let _ = v4l2::set(&sensor, cid::VFLIP, 0);
+         let (video, pixelformat, min_stride, req_flags) = match &camera.pipeline {
+             Pipeline::QcomCamss => {
+                 for index in 0..CSIPHYS {
+diff --git a/services/camera/braun/src/v4l2.rs b/services/camera/braun/src/v4l2.rs
+index 0000000..1111111 100644
+--- a/services/camera/braun/src/v4l2.rs
++++ b/services/camera/braun/src/v4l2.rs
+@@ -110,6 +110,8 @@ pub fn set_subdev_format(
+ /// Control IDs.
+ pub mod cid {
+     pub const EXPOSURE: u32 = 0x0098_0911;
++    pub const HFLIP: u32 = 0x0098_0914;
++    pub const VFLIP: u32 = 0x0098_0915;
+     pub const FOCUS_ABSOLUTE: u32 = 0x009a_090a;
+     pub const CAMERA_ORIENTATION: u32 = 0x009a_0922;
+     pub const CAMERA_SENSOR_ROTATION: u32 = 0x009a_0923;

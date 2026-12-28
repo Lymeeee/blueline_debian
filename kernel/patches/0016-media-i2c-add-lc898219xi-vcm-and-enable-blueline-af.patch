@@ -3,9 +3,8 @@ Subject: [PATCH] media: i2c: add LC898219XI VCM driver and enable Pixel 3 rear a
 
 Google Pixel 3 (blueline) uses an ON Semiconductor LC898219XI closed-loop
 Hall-effect VCM actuator at cci_i2c0 0x72 for the rear IMX363 camera.
-Add the `lc898219xi` V4L2 lens subdevice driver (DTS `lens-focus`,
-`rotation = <270>`, and `vio-supply` on `&rear_cam_vcm` are configured
-in `0006`).
+Add the `lc898219xi` V4L2 lens subdevice driver (DTS `lens-focus` from
+`sdm845-google-common.dtsi` and `vio-supply` on `&rear_cam_vcm` in `0006`).
 
 ---
 diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig

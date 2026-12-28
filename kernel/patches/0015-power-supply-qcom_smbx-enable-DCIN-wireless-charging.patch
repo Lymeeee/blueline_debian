@@ -2,7 +2,7 @@ diff --git a/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts b/arch/arm64/bo
 index 78cf886..8524d72 100644
 --- a/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
 +++ b/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
-@@ -219,3 +219,16 @@
+@@ -213,3 +213,16 @@
  		interrupts = <0 IRQ_TYPE_EDGE_RISING>;
  	};
  };
