@@ -10,9 +10,9 @@
 
 | 模块 | 状态 | 说明 |
 | --- | --- | --- |
-| **显示 & GPU** | ✅ 可用 | LG SW43408 OLED + Adreno 630；支持 DCI-P3 D65 EDID 与最高 1023 档 HBM 亮度。上游修复息屏恢复后已移除面板 LDO 的 `regulator-always-on`，`s2idle` 期间可正常关断 |
-| **触控** | ✅ 可用 | `stmfts5`；`s2idle` 唤醒后偶发失灵，目前通过 `blueline-resume.sh` 自动重载模块恢复 |
-| **USB-C & 充电** | ✅ 可用 | PMI8998 Type-C / PD PHY，支持 DRP、USB 3.0 5Gbps、9V/18W USB-PD 快充；已修复 `pmi8998_fg` 电量计电流正负号与初始化状态；附带 `blueline-power`（GTK3）控制旁路供电/禁充 |
+| **显示 & GPU** | ✅ 可用 | LG SW43408 OLED + Adreno 630；支持 DCI-P3 D65 EDID、出厂 ICC、DSI DSPP PQ LUT HDR 通路（`10→8` 抖动 + 1023 档 HBM，可通过 `blueline-power` 开关 HDR）；`blueline-sched-tune.service` 为 `deniald` 开启 RT 调度、提高 RT `uclamp_min=512` 并将 GPU IRQ 绑至 Gold 大核 |
+| **触控** | ✅ 可用 | `stmfts5`；`s2idle` 唤醒后偶发失灵，通过 `blueline-resume.sh` 自动重载模块并重新将 `stmfts_irq` 绑定到 Gold 大核恢复 |
+| **USB-C & 充电** | ✅ 可用 | PMI8998 Type-C / PD PHY，支持 DRP、USB 3.0 5Gbps、9V/18W USB-PD 快充；已修复 `pmi8998_fg` 电量计电流正负号与初始化状态；附带原生 Denial GPUI 版 `blueline-power` 控制旁路供电/禁充与 HDR |
 | **无线充电** | ✅ 可用 | `i2c10` 上的 `p9221` 驱动与 PMI8998 `DCIN` 通路（补丁 `0015`）已打通并随内核自动打包；修复电平中断风暴与遗留 WiPower 模式锁死，支持 Qi BPP 5V/900mA 与 EPP 9V/1100mA、`dc-plugin` 状态上报及旁路供电联动（三星无线反充实测输入 5.0V/874mA ≈ 4.38W，净入电池 +2.87W，中断零风暴） |
 | **USB 网卡救急** | ✅ 可用 | 开机虚拟 USB NCM 网卡（手机端 `172.16.42.1/24`）；休眠时若未插线会由 `blueline-usb-sleep.sh` 自动解绑以便控制器挂起 |
 | **Wi-Fi** | ✅ 可用 | `ath10k_snoc` (WCN3990)。为避开和 MPSS 启动抢跑导致 XPU 报错，改为 `blueline-wifi-fix.service` 延迟加载。已知休眠断连时卸载 peer 密钥会超时 `-110`（拖慢进休眠约 3 秒，不影响收发和唤醒） |
@@ -20,8 +20,8 @@
 | **音频** | ✅ 可用 | WCD9340 + 双 CS35L36 立体声外放（带 ALSA UCM2 配置）以及 DMIC0/3/4 录音；`extclk` 改用 active-only 的 `RPMH_LN_BB_CLK3_A`（配合 `0012` 补丁清零休眠态），且 `HiFi.conf` 在 `SectionVerb` 开启 `AIF1_CAP Mixer SLIM TX0` 避免开机丢失 `HiFi` profile |
 | **指纹** | ✅ 可用 | FPC1270，通过自建的 `qcom_qseecom_mobile.ko` + `tz-qsee-fingerprintd` 走 TrustZone（含 UFS RPMB listener 和 Keymaster4 HAT 鉴权） |
 | **线性马达** | ✅ 可用 | `i2c5` 上的 `cs40l20` |
-| **相机** | ✅ 可用 | 后摄 IMX363 + 双前摄 IMX355；开机由 `blueline-camera-fix.service` 重新 bind 避开 `MCLK2` 时序问题，`libcamera` 可正常抓图 |
-| **传感器 / SLPI** | ✅ 可用 | `hexagonrpcd` + `libssc` + `iio-sensor-proxy` 已接通，加速度计/环境光/距离传感器工作正常；移掉无关传感器配置（`touch_gesture`/`max11261`/`sx932x`/`camera_vsync`）后 SLPI 深度睡眠恢复正常（~0.13 Hz / ~100%） |
+| **相机** | ✅ 可用 | 后摄 IMX363 + 双前摄 IMX355；开机由 `blueline-camera-fix.service` 重新 bind 避开 `MCLK2` 时序问题；通过补丁 `0016` 接入 `lc898219xi` 闭环 VCM 驱动支持后摄自动对焦，修正后摄 DTS `rotation = <270>` 倒置问题；集成 `braun`（含连续自动对焦 CAF 与 `/etc/braun/*.toml` 双前摄 `1.0x`/`0.7x` 角色配置）及原生 GPUI 相机应用，`libcamera` 同样可用 |
+| **传感器 / SLPI** | ✅ 可用 | `hexagonrpcd` + `libssc` + `iio-sensor-proxy` 与 Phonewave `steinerd`（修复跳过 0 Hz SSC 档位、稳定 ≥20 Hz 连续采样）均已接通，加速度计/陀螺仪/磁力计/环境光/距离传感器工作正常；移掉无关传感器配置（`touch_gesture`/`max11261`/`sx932x`/`camera_vsync`）后 SLPI 深度睡眠恢复正常（~0.13 Hz / ~100%） |
 | **温控** | ✅ 可用 | 已补齐 6 路 PM8998 ADC 热敏分区（`xo` / `sdm-skin` / `quiet` / `pa` / `pmi` / `usbc`） |
 | **休眠 (`s2idle`)** | ✅ 可用 | 高通 PSCI 固件不提供 `deep` (S3)，系统走 `s2idle` + `CXSD`/`AOSD`。修完 UFS/GDSC/`clk-rpmh`/`MM1`/`ALC` 后，`7.43s` `s2idle` 实测 `qcom_stats` `cxsd` **91.8%**（`6.82s` / 24 次）、`aosd` **91.4%**（`6.79s` / 24 次），干净唤醒无看门狗 |
 | **USB-C 视频输出** | ❌ 硬件不支持 | Pixel 3 物理上未接通 DP Alt Mode，无法直接转接 HDMI/DP |
@@ -30,7 +30,7 @@
 
 4GB 内存默认开了 `zram-tools`（zstd，50% 内存 ≈ 2GB swap）。CI 的 `profile` 参数可选：
 
-* `denial`（**默认**）：Denial Wayland 合成器 + 移动壳（配套 `denialctl` 和本地设置）
+* `denial`（**默认**）：Denial Wayland 合成器 + 移动壳（配套 `denialctl`、原生 GPUI 应用 `blueline-power`/`blueline-ota`/`calls`/`messages`/`camera`/`sensors`、Phonewave 后端 `dmail`/`braun`/`steinerd`/`callaudio`、**Droidloom** Android 容器以及 **COSMIC** 应用套件 `cosmic-files`/`term`/`edit`/`player`）
 * `phosh`：GNOME/GTK 生态移动桌面，省内存、触控成熟
 * `cli`：纯命令行 + USB 网卡 + SSH，适合调试/逆向
 * `sway`：轻量 Wayland 平铺窗口管理器
@@ -51,7 +51,7 @@
 * `blueline-debian-<profile>.simg.zst`
 * `linux-image-*.deb`
 
-同时会发布到 GitHub Releases（tag 格式 `ota-YYYY.MM.DD-<short_sha>`），包含 `manifest.json`、`blueline-overlay_*.deb`、内核 `.deb` 和 `boot.img`，手机里可直接用 `blueline-ota`（GTK3 图形界面）更新。
+同时会发布到 GitHub Releases（tag 格式 `ota-YYYY.MM.DD-<short_sha>`），包含 `manifest.json`、`blueline-overlay_*.deb`、`blueline-denial-apps_*.deb`、内核 `.deb`、`boot.img` 以及按版本号增量跳过的 `droidloom-*`/`cosmic-*` 扩展包，手机里可直接用 `blueline-ota`（原生 Denial GPUI 界面）更新。
 
 ## 刷入方法（Fastboot）
 
@@ -82,8 +82,10 @@ sudo mount -o ro /dev/disk/by-partlabel/modem_a /mnt/modem
 
 ## 目录速览
 
-* `kernel/`：内核构建脚本、`config-sdm845.aarch64`、`debian-blueline.fragment` 和 `patches/0001..0015`
-* `rootfs/`：`build-rootfs.sh`、`pack-bootimg.sh`、`pack-overlay-deb.sh` 及 `overlay/`（systemd 服务、sleep 钩子、UCM2、OTA 与电源小工具）
+* `kernel/`：内核构建脚本、`config-sdm845.aarch64`、`debian-blueline.fragment` 和 `patches/0001..0016`
+* `apps/`：原生 Denial GPUI 小工具源码（`blueline-power`、`blueline-ota`）
+* `packaging/`：Denial/Phonewave 应用与 Droidloom 的 Debian 打包脚本及本地补丁
+* `rootfs/`：`build-rootfs.sh`、`pack-bootimg.sh`、`pack-overlay-deb.sh` 及 `overlay/`（systemd 服务、调度/IRQ 调优、sleep 钩子、UCM2、`/etc/braun` 相机配置、OTA apply 脚本）
 * `drivers/`：树外内核驱动（`cs40l20-blueline`、`p9221-blueline`）
 * `fingerprint/`：`qcom-qseecom-mobile` 内核模块与 `tz-qsee-fingerprintd` 守护进程
 * `DEVLOG.md`：早期调研和 bring-up 记录
