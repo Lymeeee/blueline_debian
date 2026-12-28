@@ -3,26 +3,32 @@ Subject: [PATCH] media: i2c: add LC898219XI VCM driver and enable Pixel 3 rear a
 
 Google Pixel 3 (blueline) uses an ON Semiconductor LC898219XI closed-loop
 Hall-effect VCM actuator at cci_i2c0 0x72 for the rear IMX363 camera.
-Restore `lens-focus` on Pixel 3's rear IMX363, provide `vio-supply` on
-`&rear_cam_vcm`, and add the `lc898219xi` V4L2 lens subdevice driver.
+Restore `lens-focus` on Pixel 3's rear IMX363, fix its mounting `rotation`
+to `<270>` (counter-clockwise, matching IMX363's default HFLIP+VFLIP
+readout so frames are upright when turned 90 degrees clockwise), provide
+`vio-supply` on `&rear_cam_vcm`, and add the `lc898219xi` V4L2 lens
+subdevice driver.
 
 ---
 diff --git a/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts b/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
 index 3ba8824..820f69d 100644
 --- a/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
 +++ b/arch/arm64/boot/dts/qcom/sdm845-google-blueline.dts
-@@ -187,10 +187,8 @@
+@@ -188,10 +188,14 @@
  	status = "disabled";
  };
  
--&cci_i2c0 {
--	camera@1a {
+ &cci_i2c0 {
+ 	camera@1a {
 -		/delete-property/ lens-focus;
--	};
-+&rear_cam_vcm {
-+	vio-supply = <&vreg_lvs1_1p8>;
++		rotation = <270>;
+ 	};
  };
  
++&rear_cam_vcm {
++	vio-supply = <&vreg_lvs1_1p8>;
++};
++
  / {
 diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
 index 9123814..201b6af 100644
