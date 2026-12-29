@@ -1,0 +1,134 @@
+# Google Pixel 3 (blueline) Debian boot & shutdown splash (Plymouth script theme)
+#
+# All assets are pre-rendered 1:1 for the 1080x2160 portrait OLED panel.
+# Plymouth's Image.Scale uses coarse 2x2 interpolation, so images are placed
+# at native pixel dimensions without runtime scaling.
+Window.SetBackgroundTopColor(0, 0, 0);
+Window.SetBackgroundBottomColor(0, 0, 0);
+
+screen.width = Window.GetWidth();
+screen.height = Window.GetHeight();
+screen.x = Window.GetX();
+screen.y = Window.GetY();
+
+# Center Google wordmark at exact 50% vertical height to hand off cleanly from Pixel 3 ABL
+google.image = Image("google.png");
+google.width = google.image.GetWidth();
+google.height = google.image.GetHeight();
+google.sprite = Sprite(google.image);
+google.sprite.SetPosition(
+  screen.x + screen.width / 2 - google.width / 2,
+  screen.y + screen.height * 0.50 - google.height / 2,
+  10
+);
+
+# Plump GNOME/Adwaita spinner at 72.5% vertical height (60 pre-rendered frames)
+spinner.count = 60;
+spinner.images[0] = Image("spinner-0001.png");
+spinner.images[1] = Image("spinner-0002.png");
+spinner.images[2] = Image("spinner-0003.png");
+spinner.images[3] = Image("spinner-0004.png");
+spinner.images[4] = Image("spinner-0005.png");
+spinner.images[5] = Image("spinner-0006.png");
+spinner.images[6] = Image("spinner-0007.png");
+spinner.images[7] = Image("spinner-0008.png");
+spinner.images[8] = Image("spinner-0009.png");
+spinner.images[9] = Image("spinner-0010.png");
+spinner.images[10] = Image("spinner-0011.png");
+spinner.images[11] = Image("spinner-0012.png");
+spinner.images[12] = Image("spinner-0013.png");
+spinner.images[13] = Image("spinner-0014.png");
+spinner.images[14] = Image("spinner-0015.png");
+spinner.images[15] = Image("spinner-0016.png");
+spinner.images[16] = Image("spinner-0017.png");
+spinner.images[17] = Image("spinner-0018.png");
+spinner.images[18] = Image("spinner-0019.png");
+spinner.images[19] = Image("spinner-0020.png");
+spinner.images[20] = Image("spinner-0021.png");
+spinner.images[21] = Image("spinner-0022.png");
+spinner.images[22] = Image("spinner-0023.png");
+spinner.images[23] = Image("spinner-0024.png");
+spinner.images[24] = Image("spinner-0025.png");
+spinner.images[25] = Image("spinner-0026.png");
+spinner.images[26] = Image("spinner-0027.png");
+spinner.images[27] = Image("spinner-0028.png");
+spinner.images[28] = Image("spinner-0029.png");
+spinner.images[29] = Image("spinner-0030.png");
+spinner.images[30] = Image("spinner-0031.png");
+spinner.images[31] = Image("spinner-0032.png");
+spinner.images[32] = Image("spinner-0033.png");
+spinner.images[33] = Image("spinner-0034.png");
+spinner.images[34] = Image("spinner-0035.png");
+spinner.images[35] = Image("spinner-0036.png");
+spinner.images[36] = Image("spinner-0037.png");
+spinner.images[37] = Image("spinner-0038.png");
+spinner.images[38] = Image("spinner-0039.png");
+spinner.images[39] = Image("spinner-0040.png");
+spinner.images[40] = Image("spinner-0041.png");
+spinner.images[41] = Image("spinner-0042.png");
+spinner.images[42] = Image("spinner-0043.png");
+spinner.images[43] = Image("spinner-0044.png");
+spinner.images[44] = Image("spinner-0045.png");
+spinner.images[45] = Image("spinner-0046.png");
+spinner.images[46] = Image("spinner-0047.png");
+spinner.images[47] = Image("spinner-0048.png");
+spinner.images[48] = Image("spinner-0049.png");
+spinner.images[49] = Image("spinner-0050.png");
+spinner.images[50] = Image("spinner-0051.png");
+spinner.images[51] = Image("spinner-0052.png");
+spinner.images[52] = Image("spinner-0053.png");
+spinner.images[53] = Image("spinner-0054.png");
+spinner.images[54] = Image("spinner-0055.png");
+spinner.images[55] = Image("spinner-0056.png");
+spinner.images[56] = Image("spinner-0057.png");
+spinner.images[57] = Image("spinner-0058.png");
+spinner.images[58] = Image("spinner-0059.png");
+spinner.images[59] = Image("spinner-0060.png");
+
+spinner.size = spinner.images[0].GetWidth();
+spinner.sprite = Sprite(spinner.images[0]);
+spinner.sprite.SetPosition(
+  screen.x + screen.width / 2 - spinner.size / 2,
+  screen.y + screen.height * 0.725 - spinner.size / 2,
+  20
+);
+spinner.frame = 0;
+
+# Authentic Debian swirl + serif wordmark lockup at 88.5% vertical height
+debian.swirl.image = Image("debian-swirl.png");
+debian.swirl.width = debian.swirl.image.GetWidth();
+debian.swirl.height = debian.swirl.image.GetHeight();
+debian.swirl.sprite = Sprite(debian.swirl.image);
+
+debian.word.image = Image("debian-wordmark.png");
+debian.word.width = debian.word.image.GetWidth();
+debian.word.height = debian.word.image.GetHeight();
+debian.word.sprite = Sprite(debian.word.image);
+
+debian.gap = 18;
+debian.total = debian.swirl.width + debian.gap + debian.word.width;
+debian.x = screen.x + screen.width / 2 - debian.total / 2;
+debian.y = screen.y + screen.height * 0.885;
+debian.swirl.sprite.SetPosition(debian.x, debian.y - debian.swirl.height / 2, 10);
+debian.word.sprite.SetPosition(
+  debian.x + debian.swirl.width + debian.gap,
+  debian.y - debian.word.height / 2 + 3,
+  10
+);
+
+fun refresh_callback()
+  {
+    spinner.frame += 1;
+    if (spinner.frame >= spinner.count)
+      spinner.frame = 0;
+    spinner.sprite.SetImage(spinner.images[spinner.frame]);
+  }
+
+Plymouth.SetRefreshFunction(refresh_callback);
+
+fun no_message(text)
+  {
+  }
+
+Plymouth.SetDisplayMessageFunction(no_message);
+Plymouth.SetHideMessageFunction(no_message);

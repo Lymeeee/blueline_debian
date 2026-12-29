@@ -28,6 +28,8 @@ BASE_PKGS=(
   systemd-timesyncd
   systemd-resolved
   initramfs-tools
+  plymouth
+  plymouth-themes
   udev
   dbus
   sudo
@@ -193,6 +195,7 @@ chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-usb-gadget.sh"
 chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-wifi-fix.sh"
 chmod +x "${ROOTFS_DIR}/usr/lib/systemd/system-sleep/blueline-resume.sh"
 chmod +x "${ROOTFS_DIR}/usr/lib/systemd/system-sleep/blueline-usb-sleep.sh"
+chmod +x "${ROOTFS_DIR}/usr/lib/systemd/system-generators/blueline-lpcharge-generator"
 cat > "${ROOTFS_DIR}/etc/blueline-ota-version" <<EOF
 {
   "version": "${OTA_VERSION:-dev}",
@@ -307,6 +310,12 @@ PasswordAuthentication yes
 PermitRootLogin yes
 SSHEOF
 
+# Select blueline Plymouth boot/shutdown theme BEFORE kernel initramfs generation
+if command -v plymouth-set-default-theme >/dev/null 2>&1; then
+  plymouth-set-default-theme blueline || true
+fi
+install -d -m 2775 -o root -g plugdev /var/lib/blueline || true
+
 dpkg -i /tmp/kernel.deb
 rm -f /tmp/kernel.deb
 
@@ -337,6 +346,7 @@ systemctl enable hexagonrpcd.service || true
 systemctl enable iio-sensor-proxy.service || true
 systemctl enable upower.service || true
 systemctl enable blueline-sched-tune.service || true
+systemctl enable blueline-charge-guard.service || true
 if [ "${PROFILE}" = "denial" ]; then
   mkdir -p /etc/apt/keyrings
   curl -fsSL "https://packages.denialwm.org/denial-repo-key.asc" -o /etc/apt/keyrings/denial.asc

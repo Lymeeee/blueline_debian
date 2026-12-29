@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Blueline
+Description=Google Pixel 3 (blueline) Debian boot and shutdown splash
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/blueline
+ScriptFile=/usr/share/plymouth/themes/blueline/blueline.script

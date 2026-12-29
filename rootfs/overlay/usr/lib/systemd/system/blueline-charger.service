@@ -1,0 +1,14 @@
+[Unit]
+Description=Google Pixel 3 (blueline) Offline Charging UI
+After=sysinit.target
+Conflicts=graphical.target multi-user.target
+ConditionPathExists=/usr/libexec/blueline-charger
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/bin/plymouth quit --wait
+ExecStart=/usr/libexec/blueline-charger
+Restart=no
+StandardInput=null
+StandardOutput=journal
+StandardError=journal

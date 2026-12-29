@@ -19,6 +19,9 @@ const CHARGER_DIR: &str = "/sys/class/power_supply/pmi8998-charger";
 const BATTERY_DIR: &str = "/sys/class/power_supply/qcom-battery";
 const WIRELESS_DIR: &str = "/sys/class/power_supply/wireless";
 const CHARGE_BEHAVIOUR_PATH: &str = "/sys/class/power_supply/pmi8998-charger/charge_behaviour";
+const STATE_DIR: &str = "/var/lib/blueline";
+const CHARGE_LIMIT_FILE: &str = "/var/lib/blueline/charge-limit";
+const CHARGE_MODE_FILE: &str = "/var/lib/blueline/charge-mode";
 const HDR_OUTPUT: &str = "DSI-1";
 const HDR_WHITE_NITS: &str = "180";
 const HDR_PRIMARIES: &str = "bt2020";
@@ -85,7 +88,40 @@ fn status_label(raw: &str) -> &'static str {
 }
 
 fn write_mode(mode: &str) -> Result<(), String> {
+    let _ = write_state_file(CHARGE_MODE_FILE, mode);
     fs::write(CHARGE_BEHAVIOUR_PATH, format!("{mode}\n")).map_err(|e| e.to_string())
+}
+
+fn write_state_file(path: &str, value: &str) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::create_dir_all(STATE_DIR);
+    let tmp = format!("{path}.tmp.{}", std::process::id());
+    fs::write(&tmp, format!("{value}\n")).map_err(|e| e.to_string())?;
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o664));
+    fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn read_saved_limit() -> i32 {
+    let raw = read_text(CHARGE_LIMIT_FILE);
+    if raw.is_empty() || raw.eq_ignore_ascii_case("off") || raw == "0" || raw == "100" {
+        return 0;
+    }
+    match raw.parse::<i32>() {
+        Ok(v) if (50..100).contains(&v) => v,
+        _ => 0,
+    }
+}
+
+fn write_saved_limit(limit_pct: i32) -> Result<(), String> {
+    let val = if limit_pct <= 0 || limit_pct >= 100 {
+        "off".to_owned()
+    } else {
+        limit_pct.to_string()
+    };
+    write_state_file(CHARGE_LIMIT_FILE, &val)?;
+    // Selecting a limit returns manual mode to auto so blueline-charge-guard enforces it.
+    let _ = write_state_file(CHARGE_MODE_FILE, "auto");
+    Ok(())
 }
 
 fn read_hdr_enabled() -> Option<bool> {
@@ -150,18 +186,8 @@ fn collect_metrics(tcpm_dir: &mut Option<PathBuf>, limit_pct: i32) -> PowerMetri
     let power_w = voltage_v * (current_ma / 1_000.0);
     let temp_c = read_i64(batt.join("temp"), 0) as f64 / 10.0;
 
-    let mut mode = parse_charge_behaviour(&read_text(CHARGE_BEHAVIOUR_PATH));
-    if limit_pct > 0 && capacity >= 0 {
-        if capacity >= limit_pct && mode != "inhibit-charge" {
-            if write_mode("inhibit-charge").is_ok() {
-                mode = "inhibit-charge".to_owned();
-            }
-        } else if capacity <= limit_pct - 5 && mode != "auto" {
-            if write_mode("auto").is_ok() {
-                mode = "auto".to_owned();
-            }
-        }
-    }
+    let mode = parse_charge_behaviour(&read_text(CHARGE_BEHAVIOUR_PATH));
+    let _ = limit_pct;
 
     let pd_text = if let Some(tcpm) = tcpm_dir.as_ref() {
         if read_i64(tcpm.join("online"), 0) != 0 {
@@ -231,18 +257,20 @@ impl PowerView {
             notice_gen: 0,
         };
 
-        // Initial asynchronous load of sysfs power metrics and HDR status
+        // Initial asynchronous load of sysfs power metrics, persisted limit, and HDR status
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let (tcpm_dir, metrics, hdr_enabled) = cx
+            let (tcpm_dir, saved_limit, metrics, hdr_enabled) = cx
                 .background_spawn(async {
                     let mut tcpm = find_tcpm_dir();
-                    let m = collect_metrics(&mut tcpm, 0);
+                    let lim = read_saved_limit();
+                    let m = collect_metrics(&mut tcpm, lim);
                     let hdr = read_hdr_enabled();
-                    (tcpm, m, hdr)
+                    (tcpm, lim, m, hdr)
                 })
                 .await;
             let _ = this.update(cx, |v, cx| {
                 v.tcpm_dir = tcpm_dir;
+                v.limit_pct = saved_limit;
                 v.metrics = metrics;
                 v.hdr_enabled = hdr_enabled;
                 cx.notify();
@@ -410,7 +438,6 @@ impl PowerView {
             .active(move |s| s.bg(color(fg, PRESSED_FILL)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 cx.stop_propagation();
-                this.limit_pct = 0;
                 this.set_mode(mode_key, title, cx);
                 this.refresh_metrics_async(cx);
                 cx.notify();
@@ -536,7 +563,13 @@ impl Render for PowerView {
                 cx,
             ));
 
-        let cap_options: &[(i32, &'static str)] = &[(0, "关闭"), (60, "60%"), (75, "75%"), (80, "80%")];
+        let cap_options: &[(i32, &'static str)] = &[
+            (0, "关闭"),
+            (60, "60%"),
+            (75, "75%"),
+            (80, "80%"),
+            (90, "90%"),
+        ];
         let seg = div()
             .flex()
             .p(px(3.))
@@ -552,14 +585,27 @@ impl Render for PowerView {
                     selected,
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
-                        this.limit_pct = pct;
-                        this.refresh_metrics_async(cx);
-                        let msg = if pct == 0 {
-                            "已关闭电量上限".to_owned()
-                        } else {
-                            format!("已启用 {pct}% 自动旁路")
-                        };
-                        this.show_notice(msg, false, cx);
+                        match write_saved_limit(pct) {
+                            Ok(()) => {
+                                this.limit_pct = pct;
+                                // Apply immediate hardware state if capacity already crosses limit
+                                if pct > 0 && this.metrics.capacity >= pct {
+                                    let _ = fs::write(CHARGE_BEHAVIOUR_PATH, "inhibit-charge\n");
+                                } else {
+                                    let _ = fs::write(CHARGE_BEHAVIOUR_PATH, "auto\n");
+                                }
+                                this.refresh_metrics_async(cx);
+                                let msg = if pct == 0 {
+                                    "已关闭电量上限（充满 100% 自动旁路）".to_owned()
+                                } else {
+                                    format!("已持久化启用 {pct}% 充电上限")
+                                };
+                                this.show_notice(msg, false, cx);
+                            }
+                            Err(err) => {
+                                this.show_notice(format!("保存充电上限失败: {err}"), true, cx);
+                            }
+                        }
                     }),
                 )
             }));
@@ -575,7 +621,7 @@ impl Render for PowerView {
                 div()
                     .text_size(px(13.))
                     .text_color(solid(self.look.palette.secondary))
-                    .child("达到上限自动切换旁路供电，回落 5% 后恢复充电；仅在本窗口运行时生效。"),
+                    .child("由后台守护持久化执行（重启、休眠及关机充电均生效）：达标自动切换硬件旁路，回落 5% 恢复充电；关闭上限时充满 100% 自动旁路。"),
             );
 
         let hdr_options: &[(bool, &'static str)] = &[(false, "关闭"), (true, "开启")];

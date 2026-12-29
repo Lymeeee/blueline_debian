@@ -1,0 +1,13 @@
+[Unit]
+Description=Google Pixel 3 (blueline) Persistent Charge Limit & Bypass Guard
+After=systemd-tmpfiles-setup.service local-fs.target
+ConditionPathExists=/usr/libexec/blueline-charger
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/blueline-charger guard
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target

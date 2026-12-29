@@ -1,0 +1,6 @@
+[Unit]
+Description=Google Pixel 3 (blueline) Offline Charging Mode
+AllowIsolate=yes
+Requires=sysinit.target
+After=sysinit.target
+Wants=blueline-charger.service

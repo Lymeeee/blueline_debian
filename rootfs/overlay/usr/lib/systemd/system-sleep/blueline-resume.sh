@@ -12,6 +12,10 @@ case "$1" in
     # Ensure touchscreen IRQ remains pinned to Gold CPU 5
     irq="$(awk '$NF == "stmfts_irq" {gsub(":", "", $1); print $1; exit}' /proc/interrupts)"
     [ -n "$irq" ] && echo 5 > "/proc/irq/$irq/smp_affinity_list" 2>/dev/null || true
+    # Re-sync persistent charge limit / bypass state after resume
+    if [ -x /usr/libexec/blueline-charger ]; then
+      /usr/libexec/blueline-charger apply 2>/dev/null || true
+    fi
     ;;
 esac
 exit 0

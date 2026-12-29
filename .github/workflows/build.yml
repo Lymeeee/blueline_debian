@@ -127,6 +127,8 @@ jobs:
           APPS_VER="$(date -u +%Y.%m.%d)-${SHORT_SHA}"
 
           cargo build --release --manifest-path apps/blueline-apps/Cargo.toml
+          cargo test --manifest-path apps/blueline-charger/Cargo.toml
+          cargo build --release --manifest-path apps/blueline-charger/Cargo.toml
           cargo build --release --locked --manifest-path work/denial-src/denial-apps/Cargo.toml \
             -p calls -p camera -p messages -p sensors
 
@@ -143,7 +145,8 @@ jobs:
             "${APPS_VER}" \
             out/denial-apps \
             work/denial-src \
-            apps/blueline-apps/target/release/blueline-apps
+            apps/blueline-apps/target/release/blueline-apps \
+            apps/blueline-charger/target/release/blueline-charger
 
       - name: Upload denial-apps .deb artifact
         uses: actions/upload-artifact@v4
@@ -625,6 +628,8 @@ jobs:
                   "sha256": h.hexdigest(),
                   "size": p.stat().st_size,
               }
+              if not with_dpkg and p.name.startswith("blueline-overlay_"):
+                  d["apt_depends"] = ["plymouth", "plymouth-themes"]
               if with_dpkg:
                   pkg = subprocess.check_output(["dpkg-deb", "-f", str(p), "Package"], text=True).strip()
                   pver = subprocess.check_output(["dpkg-deb", "-f", str(p), "Version"], text=True).strip()
