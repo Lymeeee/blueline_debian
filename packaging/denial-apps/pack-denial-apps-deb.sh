@@ -121,11 +121,16 @@ fi
 
 if [ -d /run/systemd/system ]; then
   systemctl daemon-reload || true
+  # Avoid QRTR QMI / rmnet_ipa0 contention between ModemManager and Phonewave dmail
+  systemctl disable --now ModemManager.service 2>/dev/null || true
+  systemctl mask ModemManager.service 2>/dev/null || true
   for unit in dmail.service braun.service steinerd.service; do
     systemctl enable "${unit}" || true
     systemctl try-restart "${unit}" || systemctl start "${unit}" || true
   done
 else
+  systemctl disable ModemManager.service 2>/dev/null || true
+  systemctl mask ModemManager.service 2>/dev/null || true
   for unit in dmail.service braun.service steinerd.service; do
     systemctl enable "${unit}" || true
   done

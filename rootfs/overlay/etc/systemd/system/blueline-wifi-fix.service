@@ -1,6 +1,6 @@
 [Unit]
 Description=Load ath10k_snoc Wi-Fi after Qualcomm modem stabilizes on Pixel 3
-After=rmtfs.service pd-mapper.service tqftpserv.service NetworkManager.service
+After=rmtfs.service pd-mapper.service tqftpserv.service
 Wants=rmtfs.service pd-mapper.service tqftpserv.service
 
 [Service]

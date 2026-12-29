@@ -133,7 +133,13 @@ int main(int argc, char **argv)
 	if (!g_daemon.plugin) {
 		g_warning("No matching hardware plugin could be loaded");
 	} else if (g_daemon.qsee_fd >= 0) {
-		g_daemon.plugin->init(g_daemon.qsee_fd);
+		int init_ret = g_daemon.plugin->init(g_daemon.qsee_fd);
+		if (init_ret < 0) {
+			g_warning("Hardware plugin '%s' init failed (%d); disabling device",
+				  g_daemon.plugin->info.plugin_name, init_ret);
+			g_daemon.plugin->deinit(g_daemon.qsee_fd);
+			g_daemon.plugin = NULL;
+		}
 	}
 
 	/* 4. Set up GLib event loop and UNIX signal handlers */

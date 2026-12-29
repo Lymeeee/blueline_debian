@@ -1,12 +1,64 @@
 From: Lyme <lyme@blueline>
-Subject: [PATCH] media: i2c: add LC898219XI VCM driver and enable Pixel 3 rear autofocus
+Subject: [PATCH] media: i2c: add LC898219XI VCM driver and enable Pixel 3 rear+front AF
 
-Google Pixel 3 (blueline) uses an ON Semiconductor LC898219XI closed-loop
-Hall-effect VCM actuator at cci_i2c0 0x72 for the rear IMX363 camera.
-Add the `lc898219xi` V4L2 lens subdevice driver (DTS `lens-focus` from
-`sdm845-google-common.dtsi` and `vio-supply` on `&rear_cam_vcm` in `0006`).
+Google Pixel 3 (blueline) uses:
+- Rear IMX363 camera: ON Semiconductor LC898219XI closed-loop Hall-effect
+  VCM actuator at cci_i2c0 0x72.
+- Front 1x IMX355 camera (@0x10): Asahi Kasei AK7375 VCM actuator at
+  cci_i2c1 0x0c (powered by PM8998 LDO22 2.864V + LVS1 1.8V per stock DTBO).
+
+Add the `lc898219xi` V4L2 lens subdevice driver (with optional `vaf-supply`,
+safe runtime-resume error cleanup, and neutral park on power-off), expose
+`vreg_l22a_2p864` (`ldo22`), and wire up `front_cam_vcm` (`ak7375`) on
+`cci_i2c1` with `lens-focus` on `front_cam`.
 
 ---
+diff --git a/arch/arm64/boot/dts/qcom/sdm845-google-common.dtsi b/arch/arm64/boot/dts/qcom/sdm845-google-common.dtsi
+index e504bb2..9a1c3f1 100644
+--- a/arch/arm64/boot/dts/qcom/sdm845-google-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sdm845-google-common.dtsi
+@@ -429,6 +429,12 @@
+ 			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
+ 		};
+ 
++		vreg_l22a_2p864: ldo22 {
++			regulator-min-microvolt = <2864000>;
++			regulator-max-microvolt = <2864000>;
++			regulator-initial-mode = <RPMH_REGULATOR_MODE_HPM>;
++		};
++
+ 		vreg_l24a_3p075: ldo24 {
+ 			regulator-min-microvolt = <3088000>;
+ 			regulator-max-microvolt = <3088000>;
+@@ -595,11 +601,18 @@
+ 		reg = <0x72>;
+ 
+ 		vdd-supply = <&camera_rear_avdd>;
++		vaf-supply = <&vreg_l22a_2p864>;
+ 	};
+ };
+ 
+ &cci_i2c1 {
+-	/* actuator @0c */
++	front_cam_vcm: camera-lens@c {
++		compatible = "asahi-kasei,ak7375";
++		reg = <0x0c>;
++
++		vdd-supply = <&vreg_l22a_2p864>;
++		vio-supply = <&vreg_lvs1_1p8>;
++	};
+ 
+ 	front_cam: camera@10 {
+ 		compatible = "sony,imx355";
+@@ -620,6 +634,8 @@
+ 		rotation = <270>;
+ 		orientation = <0>;
+ 
++		lens-focus = <&front_cam_vcm>;
++
+ 		port {
+ 			cam_front_endpoint: endpoint {
+ 				data-lanes = <1 2 3 4>;
 diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
 index 9123814..201b6af 100644
 --- a/drivers/media/i2c/Kconfig
@@ -45,7 +97,7 @@ new file mode 100644
 index 0000000..231b4ab
 --- /dev/null
 +++ b/drivers/media/i2c/lc898219xi.c
-@@ -0,0 +1,348 @@
+@@ -0,0 +1,386 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +/*
 + * ON Semiconductor LC898219XI closed-loop VCM driver
@@ -89,6 +141,7 @@ index 0000000..231b4ab
 +#define LC898219XI_WAKE_CMD		0x01
 +#define LC898219XI_STATUS_BUSY_MASK	0xe0
 +#define LC898219XI_SERVO_ENABLE		0xe9
++#define LC898219XI_SERVO_DISABLE	0x00
 +
 +static const char *const lc898219xi_supply_names[] = {
 +	"vdd",
@@ -97,6 +150,7 @@ index 0000000..231b4ab
 +
 +struct lc898219xi {
 +	struct regulator_bulk_data supplies[ARRAY_SIZE(lc898219xi_supply_names)];
++	struct regulator *vaf;
 +	struct v4l2_ctrl_handler ctrls;
 +	struct v4l2_subdev sd;
 +	struct regmap *regmap;
@@ -134,10 +188,20 @@ index 0000000..231b4ab
 +	int retry;
 +	int ret;
 +
++	if (lc898219xi->vaf) {
++		ret = regulator_enable(lc898219xi->vaf);
++		if (ret < 0) {
++			dev_err(&client->dev, "failed to enable vaf regulator: %d\n", ret);
++			return ret;
++		}
++	}
++
 +	ret = regulator_bulk_enable(ARRAY_SIZE(lc898219xi_supply_names),
 +				    lc898219xi->supplies);
 +	if (ret < 0) {
 +		dev_err(&client->dev, "failed to enable regulators: %d\n", ret);
++		if (lc898219xi->vaf)
++			regulator_disable(lc898219xi->vaf);
 +		return ret;
 +	}
 +
@@ -187,13 +251,23 @@ index 0000000..231b4ab
 +err_disable:
 +	regulator_bulk_disable(ARRAY_SIZE(lc898219xi_supply_names),
 +			       lc898219xi->supplies);
++	if (lc898219xi->vaf)
++		regulator_disable(lc898219xi->vaf);
 +	return ret;
 +}
 +
 +static int lc898219xi_power_off(struct lc898219xi *lc898219xi)
 +{
++	/* Gently park toward neutral and disable servo before cutting power */
++	(void)lc898219xi_set_dac(lc898219xi, LC898219XI_DEF_FOCUS_POS);
++	usleep_range(2000, 3000);
++	(void)cci_write(lc898219xi->regmap, LC898219XI_REG_SERVO_CTRL,
++			LC898219XI_SERVO_DISABLE, NULL);
++
 +	regulator_bulk_disable(ARRAY_SIZE(lc898219xi_supply_names),
 +			       lc898219xi->supplies);
++	if (lc898219xi->vaf)
++		regulator_disable(lc898219xi->vaf);
 +	return 0;
 +}
 +
@@ -215,7 +289,13 @@ index 0000000..231b4ab
 +	if (ret < 0)
 +		return ret;
 +
-+	return __v4l2_ctrl_handler_setup(&lc898219xi->ctrls);
++	ret = __v4l2_ctrl_handler_setup(&lc898219xi->ctrls);
++	if (ret < 0) {
++		lc898219xi_power_off(lc898219xi);
++		return ret;
++	}
++
++	return 0;
 +}
 +
 +static int lc898219xi_set_ctrl(struct v4l2_ctrl *ctrl)
@@ -303,6 +383,15 @@ index 0000000..231b4ab
 +	if (ret)
 +		return dev_err_probe(dev, ret, "failed to get regulators\n");
 +
++	lc898219xi->vaf = devm_regulator_get_optional(dev, "vaf");
++	if (IS_ERR(lc898219xi->vaf)) {
++		if (PTR_ERR(lc898219xi->vaf) == -ENODEV)
++			lc898219xi->vaf = NULL;
++		else
++			return dev_err_probe(dev, PTR_ERR(lc898219xi->vaf),
++					     "failed to get vaf regulator\n");
++	}
++
 +	ret = lc898219xi_power_on(lc898219xi);
 +	if (ret)
 +		return dev_err_probe(dev, ret, "power on failed\n");
@@ -357,14 +446,15 @@ index 0000000..231b4ab
 +	struct lc898219xi *lc898219xi = sd_to_lc898219xi(sd);
 +	struct device *dev = &client->dev;
 +
-+	v4l2_async_unregister_subdev(&lc898219xi->sd);
-+	v4l2_ctrl_handler_free(&lc898219xi->ctrls);
-+	media_entity_cleanup(&lc898219xi->sd.entity);
-+
 +	pm_runtime_disable(dev);
++	pm_runtime_dont_use_autosuspend(dev);
 +	if (!pm_runtime_status_suspended(dev))
 +		lc898219xi_power_off(lc898219xi);
 +	pm_runtime_set_suspended(dev);
++
++	v4l2_async_unregister_subdev(&lc898219xi->sd);
++	v4l2_ctrl_handler_free(&lc898219xi->ctrls);
++	media_entity_cleanup(&lc898219xi->sd.entity);
 +}
 +
 +static const struct of_device_id lc898219xi_of_table[] = {

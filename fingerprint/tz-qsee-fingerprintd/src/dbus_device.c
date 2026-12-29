@@ -114,6 +114,8 @@ static const char * const s_canonical_fingers[] = {
 static void stop_active_session(struct tzfp_daemon *d)
 {
 	s_worker_active = false;
+	if (d->plugin && d->plugin->cancel)
+		d->plugin->cancel();
 	if (s_worker_thread) {
 		pthread_join(s_worker_thread, NULL);
 		s_worker_thread = 0;
@@ -228,7 +230,7 @@ static const char *pick_unused_finger_name(GList *list)
 static GList *sync_enrolled_fingers(struct tzfp_daemon *d, const char *user)
 {
 	const char *target = (user && user[0]) ? user :
-			     (d->claimed_user ? d->claimed_user : "kupfer");
+			     (d->claimed_user ? d->claimed_user : "debian");
 	GList *list = load_enrolled_fingers(target);
 	uint32_t fids[10] = {};
 	int fid_count = 0;
@@ -266,7 +268,7 @@ static char *lookup_finger_name_for_fid(struct tzfp_daemon *d,
 					const char *user,
 					uint32_t fid)
 {
-	const char *target = (user && user[0]) ? user : "kupfer";
+	const char *target = (user && user[0]) ? user : "debian";
 	GList *list = load_enrolled_fingers(target);
 	uint32_t fids[10] = {};
 	int fid_count = 0;
@@ -339,6 +341,8 @@ static void *enroll_worker(void *arg)
 	while (s_worker_active) {
 		int rem = -1;
 		int ret = d->plugin->enroll_step(d->qsee_fd, &rem);
+		if (ret == -ECANCELED)
+			break;
 		if (ret == 0) {
 			bool done = (rem == 0);
 			const char *status_str = done ? "enroll-completed" : "enroll-stage-passed";
@@ -373,8 +377,10 @@ static void *enroll_worker(void *arg)
 						     "EnrollStatus",
 						     g_variant_new("(sb)", "enroll-retry-scan", FALSE),
 						     NULL);
+			g_usleep(50000);
+		} else if (!d->plugin->cancel) {
+			g_usleep(50000); /* Polling backoff only for non-eventfd plugins */
 		}
-		g_usleep(50000); /* 50 ms backoff */
 	}
 
 	s_worker_active = false;
@@ -403,6 +409,8 @@ static void *verify_worker(void *arg)
 		bool matched = false;
 
 		int ret = d->plugin->verify_step(d->qsee_fd, &fid, &matched);
+		if (ret == -ECANCELED)
+			break;
 		if (ret == 0 && matched) {
 			char *matched_finger = lookup_finger_name_for_fid(d, d->claimed_user, fid);
 
@@ -432,8 +440,10 @@ static void *verify_worker(void *arg)
 						     "VerifyStatus",
 						     g_variant_new("(sb)", "verify-no-match", FALSE),
 						     NULL);
+			g_usleep(50000);
+		} else if (!d->plugin->cancel || ret != -EAGAIN) {
+			g_usleep(50000);
 		}
-		g_usleep(50000); /* 50 ms backoff */
 	}
 
 	s_worker_active = false;
@@ -564,7 +574,7 @@ static void handle_device_method(GDBusConnection *conn,
 
 		g_variant_get(parameters, "(&s)", &user);
 		target_user = (user && user[0]) ? user :
-			      (d->claimed_user ? d->claimed_user : "kupfer");
+			      (d->claimed_user ? d->claimed_user : "debian");
 		list = sync_enrolled_fingers(d, target_user);
 		g_variant_builder_init(&builder, G_VARIANT_TYPE("as"));
 		for (l = list; l; l = l->next)
@@ -573,7 +583,7 @@ static void handle_device_method(GDBusConnection *conn,
 		g_dbus_method_invocation_return_value(invocation, g_variant_new("(as)", &builder));
 	} else if (g_strcmp0(method_name, "DeleteEnrolledFingers") == 0 ||
 		   g_strcmp0(method_name, "DeleteEnrolledFingers2") == 0) {
-		const char *user = d->claimed_user ? d->claimed_user : "kupfer";
+		const char *user = d->claimed_user ? d->claimed_user : "debian";
 		uint32_t fids[10] = {};
 		int fid_count = 0;
 		char *path;
@@ -593,7 +603,7 @@ static void handle_device_method(GDBusConnection *conn,
 		g_dbus_method_invocation_return_value(invocation, NULL);
 	} else if (g_strcmp0(method_name, "DeleteEnrolledFinger") == 0) {
 		const gchar *finger_name;
-		const char *user = d->claimed_user ? d->claimed_user : "kupfer";
+		const char *user = d->claimed_user ? d->claimed_user : "debian";
 		GList *list;
 		GList *filtered = NULL;
 		GList *l;
@@ -624,7 +634,7 @@ static void handle_device_method(GDBusConnection *conn,
 	} else if (g_strcmp0(method_name, "EnrollStart") == 0) {
 		const gchar *finger_name;
 		const char *target_finger;
-		const char *user = d->claimed_user ? d->claimed_user : "kupfer";
+		const char *user = d->claimed_user ? d->claimed_user : "debian";
 		GList *list;
 
 		g_variant_get(parameters, "(&s)", &finger_name);

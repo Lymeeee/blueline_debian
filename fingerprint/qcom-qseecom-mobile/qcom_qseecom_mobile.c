@@ -93,6 +93,9 @@
 /* Maximum length of a TrustZone application name including NUL terminator */
 #define QSEE_MAX_APP_NAME_SIZE			64
 
+/* Maximum number of simultaneously resident TAs tracked for auto-unload */
+#define QSEE_MAX_LOADED_APPS			8
+
 /* Upper bound on consecutive listener upcalls per TA command to prevent hangs */
 #define QSEE_MAX_LISTENER_ROUNDS		256
 
@@ -296,6 +299,11 @@ static void qsee_listener_free(struct kref *kref)
  * @loaded_app_id:   Most recently loaded TA app_id cached by the driver.
  * @loaded_app_name: Name of the most recently loaded TA.
  */
+struct qsee_loaded_app {
+	u32 id;
+	char name[QSEE_MAX_APP_NAME_SIZE];
+};
+
 struct qsee_mobile_dev {
 	struct miscdevice miscdev;
 	struct qcom_tzmem_pool *mempool;
@@ -306,8 +314,7 @@ struct qsee_mobile_dev {
 	struct mutex smc_lock;
 	struct mutex listener_lock;
 	struct list_head listeners;
-	u32 loaded_app_id;
-	char loaded_app_name[64];
+	struct qsee_loaded_app loaded_apps[QSEE_MAX_LOADED_APPS];
 };
 
 static struct qsee_mobile_dev *qdev;
@@ -617,6 +624,7 @@ static int qsee_listener_respond(struct qsee_mobile_dev *qd, u32 id, u32 status,
 static u32 qsee_mobile_dispatch_listener(struct qsee_mobile_dev *qd, u32 id)
 {
 	struct qsee_mobile_listener *listener;
+	u32 status;
 	int ret;
 
 	mutex_lock(&qd->listener_lock);
@@ -627,18 +635,24 @@ static u32 qsee_mobile_dispatch_listener(struct qsee_mobile_dev *qd, u32 id)
 		return 0xFFFFFFFF;
 	}
 
+	kref_get(&listener->ref);
 	listener->answered = false;
 	listener->pending = true;
 	wake_up_interruptible(&listener->req_wq);
 	mutex_unlock(&qd->listener_lock);
 
-	ret = wait_event_interruptible(listener->resp_wq, listener->answered);
-	if (ret) {
-		pr_err("qseecom_mobile: listener %u interrupted while waiting for userspace\n", id);
-		return 0xFFFFFFFF;
+	ret = wait_event_interruptible(listener->resp_wq,
+				       listener->answered || listener->dead);
+	if (ret || listener->dead) {
+		if (ret)
+			pr_err("qseecom_mobile: listener %u interrupted while waiting for userspace\n", id);
+		status = 0xFFFFFFFF;
+	} else {
+		status = listener->resp_status;
 	}
 
-	return listener->resp_status;
+	kref_put(&listener->ref, qsee_listener_free);
+	return status;
 }
 
 /**
@@ -752,11 +766,56 @@ static int qsee_app_get_id(struct qsee_mobile_dev *qd, const char *app_name, u32
  *
  * Return: 0 on success, negative errno on firmware or QSEE failure.
  */
+static void qsee_track_loaded_app(struct qsee_mobile_dev *qd, const char *name, u32 app_id)
+{
+	int i, free_idx = -1;
+
+	for (i = 0; i < QSEE_MAX_LOADED_APPS; i++) {
+		if (qd->loaded_apps[i].id == app_id ||
+		    (qd->loaded_apps[i].id && strcmp(qd->loaded_apps[i].name, name) == 0)) {
+			qd->loaded_apps[i].id = app_id;
+			strscpy(qd->loaded_apps[i].name, name, sizeof(qd->loaded_apps[i].name));
+			return;
+		}
+		if (!qd->loaded_apps[i].id && free_idx < 0)
+			free_idx = i;
+	}
+	if (free_idx >= 0) {
+		qd->loaded_apps[free_idx].id = app_id;
+		strscpy(qd->loaded_apps[free_idx].name, name, sizeof(qd->loaded_apps[free_idx].name));
+	}
+}
+
+static bool qsee_find_tracked_app(struct qsee_mobile_dev *qd, const char *name, u32 *app_id)
+{
+	int i;
+
+	for (i = 0; i < QSEE_MAX_LOADED_APPS; i++) {
+		if (qd->loaded_apps[i].id && strcmp(qd->loaded_apps[i].name, name) == 0) {
+			*app_id = qd->loaded_apps[i].id;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void qsee_untrack_loaded_app(struct qsee_mobile_dev *qd, u32 app_id)
+{
+	int i;
+
+	for (i = 0; i < QSEE_MAX_LOADED_APPS; i++) {
+		if (qd->loaded_apps[i].id == app_id) {
+			qd->loaded_apps[i].id = 0;
+			qd->loaded_apps[i].name[0] = '\0';
+		}
+	}
+}
+
 static int qsee_app_load(struct qsee_mobile_dev *qd, struct device *dev,
 			 const char *app_name, u32 *app_id)
 {
 	const struct firmware *mdt;
-	const struct firmware *seg_fw;
+	const struct firmware **segs = NULL;
 	char fw_name[128];
 	void *fw_buf;
 	phys_addr_t fw_phys;
@@ -767,16 +826,19 @@ static int qsee_app_load(struct qsee_mobile_dev *qd, struct device *dev,
 	u8 *buf_ptr;
 	int ret, i;
 
-	if (qd->loaded_app_id && strcmp(qd->loaded_app_name, app_name) == 0) {
-		*app_id = qd->loaded_app_id;
+	mutex_lock(&qd->smc_lock);
+	if (qsee_find_tracked_app(qd, app_name, app_id)) {
+		mutex_unlock(&qd->smc_lock);
 		pr_info("qseecom_mobile: app '%s' already loaded in driver with id %u\n", app_name, *app_id);
 		return 0;
 	}
+	mutex_unlock(&qd->smc_lock);
 
 	ret = qsee_app_get_id(qd, app_name, app_id);
 	if (!ret) {
-		qd->loaded_app_id = *app_id;
-		strscpy(qd->loaded_app_name, app_name, sizeof(qd->loaded_app_name));
+		mutex_lock(&qd->smc_lock);
+		qsee_track_loaded_app(qd, app_name, *app_id);
+		mutex_unlock(&qd->smc_lock);
 		pr_info("qseecom_mobile: app '%s' already loaded with id %u\n", app_name, *app_id);
 		return 0;
 	}
@@ -813,21 +875,27 @@ static int qsee_app_load(struct qsee_mobile_dev *qd, struct device *dev,
 	mdt_len = mdt->size;
 	total_len = mdt_len;
 
-	/* Pre-check segments and compute total buffer size */
+	if (num_segments > 0) {
+		segs = kcalloc(num_segments, sizeof(*segs), GFP_KERNEL);
+		if (!segs) {
+			release_firmware(mdt);
+			return -ENOMEM;
+		}
+	}
+
+	/* Load each segment once and compute total contiguous buffer size */
 	for (i = 0; i < num_segments; i++) {
 		snprintf(fw_name, sizeof(fw_name), "%s.b%02d", app_name, i);
-		ret = request_firmware(&seg_fw, fw_name, dev);
+		ret = request_firmware(&segs[i], fw_name, dev);
 		if (ret) {
 			snprintf(fw_name, sizeof(fw_name), "qcom/sdm845/Google/blueline/%s.b%02d", app_name, i);
-			ret = request_firmware(&seg_fw, fw_name, dev);
+			ret = request_firmware(&segs[i], fw_name, dev);
 		}
 		if (ret) {
 			pr_err("qseecom_mobile: failed to locate segment %s.b%02d: %d\n", app_name, i, ret);
-			release_firmware(mdt);
-			return ret;
+			goto err_release_fw;
 		}
-		total_len += seg_fw->size;
-		release_firmware(seg_fw);
+		total_len += segs[i]->size;
 	}
 
 	pr_info("qseecom_mobile: loading '%s': mdt_len=%zu total_len=%zu segments=%u\n",
@@ -835,35 +903,27 @@ static int qsee_app_load(struct qsee_mobile_dev *qd, struct device *dev,
 
 	fw_buf = qcom_tzmem_alloc(qd->mempool, total_len, GFP_KERNEL);
 	if (!fw_buf) {
-		release_firmware(mdt);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto err_release_fw;
 	}
 
 	fw_phys = qcom_tzmem_to_phys(fw_buf);
 	buf_ptr = (u8 *)fw_buf;
 
-	/* Copy MDT header */
+	/* Copy MDT header and segments into contiguous TZMEM buffer */
 	memcpy(buf_ptr, mdt->data, mdt_len);
 	buf_ptr += mdt_len;
 	release_firmware(mdt);
+	mdt = NULL;
 
-	/* Copy each segment into contiguous TZMEM buffer */
 	for (i = 0; i < num_segments; i++) {
-		snprintf(fw_name, sizeof(fw_name), "%s.b%02d", app_name, i);
-		ret = request_firmware(&seg_fw, fw_name, dev);
-		if (ret) {
-			snprintf(fw_name, sizeof(fw_name), "qcom/sdm845/Google/blueline/%s.b%02d", app_name, i);
-			ret = request_firmware(&seg_fw, fw_name, dev);
-		}
-		if (ret) {
-			pr_err("qseecom_mobile: failed to reload segment %s.b%02d: %d\n", app_name, i, ret);
-			qcom_tzmem_free(fw_buf);
-			return ret;
-		}
-		memcpy(buf_ptr, seg_fw->data, seg_fw->size);
-		buf_ptr += seg_fw->size;
-		release_firmware(seg_fw);
+		memcpy(buf_ptr, segs[i]->data, segs[i]->size);
+		buf_ptr += segs[i]->size;
+		release_firmware(segs[i]);
+		segs[i] = NULL;
 	}
+	kfree(segs);
+	segs = NULL;
 
 	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
 	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
@@ -877,6 +937,11 @@ static int qsee_app_load(struct qsee_mobile_dev *qd, struct device *dev,
 	ret = qsee_smc_call(qd, &desc, &res);
 	if (!ret && res.result == QSEECOM_RESULT_INCOMPLETE)
 		ret = qsee_service_listeners(qd, &res);
+	if (!ret && res.result == QSEECOM_RESULT_SUCCESS &&
+	    res.resp_type == QSEECOM_SCM_RES_APP_ID) {
+		*app_id = res.data;
+		qsee_track_loaded_app(qd, app_name, *app_id);
+	}
 	mutex_unlock(&qd->smc_lock);
 
 	qcom_tzmem_free(fw_buf);
@@ -892,11 +957,20 @@ static int qsee_app_load(struct qsee_mobile_dev *qd, struct device *dev,
 		return -EIO;
 	}
 
-	*app_id = res.data;
-	qd->loaded_app_id = *app_id;
-	strscpy(qd->loaded_app_name, app_name, sizeof(qd->loaded_app_name));
 	pr_info("qseecom_mobile: successfully loaded '%s' with id %u\n", app_name, *app_id);
 	return 0;
+
+err_release_fw:
+	if (segs) {
+		for (i = 0; i < num_segments; i++) {
+			if (segs[i])
+				release_firmware(segs[i]);
+		}
+		kfree(segs);
+	}
+	if (mdt)
+		release_firmware(mdt);
+	return ret;
 }
 
 /**
@@ -912,11 +986,6 @@ static int qsee_app_shutdown(struct qsee_mobile_dev *qd, u32 app_id)
 	struct qsee_scm_resp res = {};
 	int ret;
 
-	if (qd->loaded_app_id == app_id) {
-		qd->loaded_app_id = 0;
-		qd->loaded_app_name[0] = '\0';
-	}
-
 	desc.owner = QSEECOM_TZ_OWNER_QSEE_OS;
 	desc.svc = QSEECOM_TZ_SVC_APP_MGR;
 	desc.cmd = QSEECOM_TZ_CMD_APP_SHUTDOWN;
@@ -924,6 +993,7 @@ static int qsee_app_shutdown(struct qsee_mobile_dev *qd, u32 app_id)
 	desc.args[0] = app_id;
 
 	mutex_lock(&qd->smc_lock);
+	qsee_untrack_loaded_app(qd, app_id);
 	ret = qsee_smc_call(qd, &desc, &res);
 	mutex_unlock(&qd->smc_lock);
 
@@ -1117,6 +1187,7 @@ static long qsee_mobile_ioctl(struct file *file, unsigned int cmd, unsigned long
 
 	case QSEECOM_MOBILE_IOC_SEND_CMD: {
 		struct qseecom_mobile_send_cmd req;
+		size_t clear_req, clear_rsp;
 
 		if (copy_from_user(&req, argp, sizeof(req)))
 			return -EFAULT;
@@ -1124,15 +1195,19 @@ static long qsee_mobile_ioctl(struct file *file, unsigned int cmd, unsigned long
 		if (req.req_len > QSEE_MAX_REQ_SIZE || req.rsp_len > QSEE_MAX_RSP_SIZE)
 			return -EINVAL;
 
+		clear_req = max_t(size_t, req.req_len, 256);
+		clear_rsp = min_t(size_t, max_t(size_t, req.rsp_len, 256), QSEE_MAX_RSP_SIZE);
+
 		mutex_lock(&qdev->smc_lock);
 
-		memset(qdev->req_buf, 0, QSEE_MAX_REQ_SIZE);
 		if (copy_from_user(qdev->req_buf, (void __user *)req.req_ptr, req.req_len)) {
 			mutex_unlock(&qdev->smc_lock);
 			return -EFAULT;
 		}
+		if (clear_req > req.req_len)
+			memset((u8 *)qdev->req_buf + req.req_len, 0, clear_req - req.req_len);
 
-		memset(qdev->rsp_buf, 0, QSEE_MAX_RSP_SIZE);
+		memset(qdev->rsp_buf, 0, clear_rsp);
 
 		ret = qsee_app_send(qdev, req.app_id,
 				    qdev->req_buf, req.req_len,
@@ -1155,7 +1230,7 @@ static long qsee_mobile_ioctl(struct file *file, unsigned int cmd, unsigned long
 		struct qseecom_mobile_send_modified_cmd req;
 		void *shared_buf;
 		phys_addr_t shared_phys;
-		size_t alloc_len;
+		size_t alloc_len, clear_req, clear_rsp;
 
 		if (copy_from_user(&req, argp, sizeof(req)))
 			return -EFAULT;
@@ -1178,25 +1253,30 @@ static long qsee_mobile_ioctl(struct file *file, unsigned int cmd, unsigned long
 			return -EOVERFLOW;
 		}
 
-		memset(shared_buf, 0, alloc_len);
 		if (copy_from_user(shared_buf, (void __user *)req.shared_ptr, req.shared_len)) {
 			qcom_tzmem_free(shared_buf);
 			return -EFAULT;
 		}
+		if (alloc_len > req.shared_len)
+			memset((u8 *)shared_buf + req.shared_len, 0, alloc_len - req.shared_len);
+
+		clear_req = max_t(size_t, req.req_len, 256);
+		clear_rsp = min_t(size_t, max_t(size_t, req.rsp_len, 256), QSEE_MAX_RSP_SIZE);
 
 		mutex_lock(&qdev->smc_lock);
 
-		memset(qdev->req_buf, 0, QSEE_MAX_REQ_SIZE);
 		if (copy_from_user(qdev->req_buf, (void __user *)req.req_ptr, req.req_len)) {
 			mutex_unlock(&qdev->smc_lock);
 			qcom_tzmem_free(shared_buf);
 			return -EFAULT;
 		}
+		if (clear_req > req.req_len)
+			memset((u8 *)qdev->req_buf + req.req_len, 0, clear_req - req.req_len);
 
 		/* Patch 32-bit physical address of shared_buf into req_buf */
 		*(__le32 *)((u8 *)qdev->req_buf + req.patch_offset) = cpu_to_le32((u32)shared_phys);
 
-		memset(qdev->rsp_buf, 0, QSEE_MAX_RSP_SIZE);
+		memset(qdev->rsp_buf, 0, clear_rsp);
 
 		ret = qsee_app_send(qdev, req.app_id,
 				    qdev->req_buf, req.req_len,
@@ -1215,6 +1295,7 @@ static long qsee_mobile_ioctl(struct file *file, unsigned int cmd, unsigned long
 	case QSEECOM_MOBILE_IOC_REGISTER_LISTENER: {
 		struct qseecom_mobile_reg_listener req;
 		struct qsee_mobile_listener *listener;
+		bool exists;
 
 		if (copy_from_user(&req, argp, sizeof(req)))
 			return -EFAULT;
@@ -1223,23 +1304,20 @@ static long qsee_mobile_ioctl(struct file *file, unsigned int cmd, unsigned long
 			return -EINVAL;
 
 		mutex_lock(&qdev->listener_lock);
-		if (qsee_find_listener(qdev, req.listener_id)) {
-			mutex_unlock(&qdev->listener_lock);
+		exists = qsee_find_listener(qdev, req.listener_id) != NULL;
+		mutex_unlock(&qdev->listener_lock);
+		if (exists)
 			return -EBUSY;
-		}
 
 		listener = kzalloc(sizeof(*listener), GFP_KERNEL);
-		if (!listener) {
-			mutex_unlock(&qdev->listener_lock);
+		if (!listener)
 			return -ENOMEM;
-		}
 
 		listener->id = req.listener_id;
 		listener->sb_len = req.sb_size;
 		listener->sb_virt = qcom_tzmem_alloc(qdev->mempool, req.sb_size, GFP_KERNEL);
 		if (!listener->sb_virt) {
 			kfree(listener);
-			mutex_unlock(&qdev->listener_lock);
 			return -ENOMEM;
 		}
 
@@ -1247,14 +1325,22 @@ static long qsee_mobile_ioctl(struct file *file, unsigned int cmd, unsigned long
 		init_waitqueue_head(&listener->req_wq);
 		init_waitqueue_head(&listener->resp_wq);
 
+		/* Register with TZ outside listener_lock to preserve smc_lock -> listener_lock order */
 		ret = qsee_listener_register(qdev, listener->id, listener->sb_virt, listener->sb_len);
 		if (ret) {
 			qcom_tzmem_free(listener->sb_virt);
 			kfree(listener);
-			mutex_unlock(&qdev->listener_lock);
 			return ret;
 		}
 
+		mutex_lock(&qdev->listener_lock);
+		if (qsee_find_listener(qdev, req.listener_id)) {
+			mutex_unlock(&qdev->listener_lock);
+			qsee_listener_deregister(qdev, listener->id);
+			qcom_tzmem_free(listener->sb_virt);
+			kfree(listener);
+			return -EBUSY;
+		}
 		list_add_tail(&listener->node, &qdev->listeners);
 		mutex_unlock(&qdev->listener_lock);
 		break;
@@ -1334,19 +1420,24 @@ static long qsee_mobile_ioctl(struct file *file, unsigned int cmd, unsigned long
 
 		mutex_lock(&qdev->listener_lock);
 		listener = qsee_find_listener(qdev, req.listener_id);
+		if (listener)
+			kref_get(&listener->ref);
 		mutex_unlock(&qdev->listener_lock);
 		if (!listener)
 			return -ENOENT;
 
 		if (req.buf_ptr && req.buf_len) {
 			size_t to_copy = min_t(size_t, req.buf_len, listener->sb_len);
-			if (copy_from_user(listener->sb_virt, (void __user *)req.buf_ptr, to_copy))
+			if (copy_from_user(listener->sb_virt, (void __user *)req.buf_ptr, to_copy)) {
+				kref_put(&listener->ref, qsee_listener_free);
 				return -EFAULT;
+			}
 		}
 
 		listener->resp_status = req.status;
 		listener->answered = true;
 		wake_up_interruptible(&listener->resp_wq);
+		kref_put(&listener->ref, qsee_listener_free);
 		break;
 	}
 
@@ -1364,29 +1455,49 @@ static long qsee_mobile_ioctl(struct file *file, unsigned int cmd, unsigned long
  *
  * Return: 0.
  */
-static int qsee_mobile_release(struct inode *inode, struct file *file)
+static void qsee_cleanup_all_state(struct qsee_mobile_dev *qd)
 {
 	struct qsee_mobile_listener *listener, *tmp;
+	LIST_HEAD(dead_listeners);
+	u32 app_ids[QSEE_MAX_LOADED_APPS] = {};
+	int i, n_apps = 0;
 
-	pr_info("qseecom_mobile: device closed\n");
-
-	if (qdev->loaded_app_id) {
-		pr_info("qseecom_mobile: auto-unloading app %u ('%s') on close\n",
-			qdev->loaded_app_id, qdev->loaded_app_name);
-		qsee_app_shutdown(qdev, qdev->loaded_app_id);
-	}
-
-	mutex_lock(&qdev->listener_lock);
-	list_for_each_entry_safe(listener, tmp, &qdev->listeners, node) {
-		list_del(&listener->node);
+	/* Detach and wake all listeners before acquiring smc_lock (avoid AB-BA deadlock) */
+	mutex_lock(&qd->listener_lock);
+	list_splice_init(&qd->listeners, &dead_listeners);
+	list_for_each_entry(listener, &dead_listeners, node) {
 		listener->dead = true;
 		wake_up_all(&listener->req_wq);
 		wake_up_all(&listener->resp_wq);
-		qsee_listener_deregister(qdev, listener->id);
+	}
+	mutex_unlock(&qd->listener_lock);
+
+	mutex_lock(&qd->smc_lock);
+	for (i = 0; i < QSEE_MAX_LOADED_APPS; i++) {
+		if (qd->loaded_apps[i].id) {
+			pr_info("qseecom_mobile: auto-unloading app %u ('%s')\n",
+				qd->loaded_apps[i].id, qd->loaded_apps[i].name);
+			app_ids[n_apps++] = qd->loaded_apps[i].id;
+			qd->loaded_apps[i].id = 0;
+			qd->loaded_apps[i].name[0] = '\0';
+		}
+	}
+	mutex_unlock(&qd->smc_lock);
+
+	for (i = 0; i < n_apps; i++)
+		qsee_app_shutdown(qd, app_ids[i]);
+
+	list_for_each_entry_safe(listener, tmp, &dead_listeners, node) {
+		list_del(&listener->node);
+		qsee_listener_deregister(qd, listener->id);
 		kref_put(&listener->ref, qsee_listener_free);
 	}
-	mutex_unlock(&qdev->listener_lock);
+}
 
+static int qsee_mobile_release(struct inode *inode, struct file *file)
+{
+	pr_info("qseecom_mobile: device closed\n");
+	qsee_cleanup_all_state(qdev);
 	return 0;
 }
 
@@ -1481,23 +1592,8 @@ err_free_qdev:
  */
 static void __exit qsee_mobile_exit(void)
 {
-	struct qsee_mobile_listener *listener, *tmp;
-
-	if (qdev->loaded_app_id)
-		qsee_app_shutdown(qdev, qdev->loaded_app_id);
-
 	misc_deregister(&qdev->miscdev);
-
-	mutex_lock(&qdev->listener_lock);
-	list_for_each_entry_safe(listener, tmp, &qdev->listeners, node) {
-		list_del(&listener->node);
-		listener->dead = true;
-		wake_up_all(&listener->req_wq);
-		wake_up_all(&listener->resp_wq);
-		qsee_listener_deregister(qdev, listener->id);
-		kref_put(&listener->ref, qsee_listener_free);
-	}
-	mutex_unlock(&qdev->listener_lock);
+	qsee_cleanup_all_state(qdev);
 
 	qcom_tzmem_free(qdev->sglist_buf);
 	qcom_tzmem_free(qdev->rsp_buf);

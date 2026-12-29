@@ -27,7 +27,7 @@ index 2b642ae..0557921 100644
  /// Preview slots: one being written, one with the client, one spare.
  const SLOTS: usize = 3;
  
-@@ -135,36 +142,233 @@ pub fn start(socket: OwnedFd) -> std::io::Result<()> {
+@@ -135,36 +142,249 @@ pub fn start(socket: OwnedFd) -> std::io::Result<()> {
          .map(drop)
  }
  
@@ -141,6 +141,32 @@ index 2b642ae..0557921 100644
 +        self.min_score = f32::INFINITY;
 +    }
 +
++    fn start_fine_around(&mut self, center_pos: u32, reset_min: Option<f32>) -> Option<u32> {
++        let min = *self.travel.start();
++        let max = *self.travel.end();
++        let step = i64::from(self.scaled_step(AF_FINE_STEP));
++        let center = i64::from(center_pos);
++        self.phase = AfPhase::Fine;
++        self.positions = (-2..=2)
++            .map(|i| (center + i * step).clamp(i64::from(min), i64::from(max)) as u32)
++            .collect();
++        self.positions.dedup();
++        self.index = 0;
++        self.best_score = 0.0;
++        self.best_pos = self.positions[0];
++        if let Some(m) = reset_min {
++            self.min_score = m;
++        }
++        self.settle = 1;
++        let target = self.positions[0];
++        if self.pos != target {
++            self.pos = target;
++            Some(self.pos)
++        } else {
++            None
++        }
++    }
++
 +    fn focus_at(&mut self, x: f32, y: f32) {
 +        self.x = x;
 +        self.y = y;
@@ -192,6 +218,7 @@ index 2b642ae..0557921 100644
 +                    self.pos.saturating_sub(step).max(min),
 +                    self.pos.saturating_add(step).min(max),
 +                ];
++                self.positions.dedup();
 +                self.index = 0;
 +                self.best_score = 0.0;
 +                self.best_pos = self.pos;
@@ -232,14 +259,9 @@ index 2b642ae..0557921 100644
 +
 +        if self.phase == AfPhase::Probe {
 +            if self.best_score > self.probe_score + self.probe_score / 10.0 {
-+                self.start_scan(false);
-+                let target = self.positions[0];
-+                if self.pos != target {
-+                    self.pos = target;
-+                    self.settle = 1;
-+                    return Some(self.pos);
-+                }
-+                return None;
++                // Refine locally around the sharper probe point instead of full-range hunting.
++                let target = self.best_pos;
++                return self.start_fine_around(target, Some(self.probe_score));
 +            }
 +            // No clear improvement: retain the original focus, not noise.
 +            self.best_pos = self.probe_pos;
@@ -247,19 +269,8 @@ index 2b642ae..0557921 100644
 +        }
 +
 +        if self.phase == AfPhase::Coarse {
-+            let min = *self.travel.start();
-+            let max = *self.travel.end();
-+            let step = i64::from(self.scaled_step(AF_FINE_STEP));
-+            let center = i64::from(self.best_pos);
-+            self.phase = AfPhase::Fine;
-+            self.positions = (-2..=2)
-+                .map(|i| (center + i * step).clamp(i64::from(min), i64::from(max)) as u32)
-+                .collect();
-+            self.index = 0;
-+            self.best_score = 0.0;
-+            self.settle = 1;
-+            self.pos = self.positions[0];
-+            return Some(self.pos);
++            let target = self.best_pos;
++            return self.start_fine_around(target, None);
          }
 +
 +        // A nearly flat contrast curve is not evidence of optical focus.
@@ -276,9 +287,14 @@ index 2b642ae..0557921 100644
 +        self.locked_score = self.best_score;
 +        self.locked_frames = 0;
 +        self.drop_frames = 0;
-+        self.pos = self.best_pos;
-+        self.settle = 1;
-+        Some(self.pos)
++        if self.pos != self.best_pos {
++            self.pos = self.best_pos;
++            self.settle = 1;
++            Some(self.pos)
++        } else {
++            self.settle = 0;
++            None
++        }
      }
  }
  
@@ -311,11 +327,25 @@ index 2b642ae..0557921 100644
                          }
                      }
                      Request::Release(slot) => {
-@@ -386,13 +591,17 @@ impl Session {
+@@ -383,17 +606,31 @@ impl Session {
+             if since_exposure >= AE_EVERY
+                 && let Some(next) = isp::meter(&stats, exposure, &camera)
+             {
++                let prev_ev = (exposure.lines as f64)
++                    * (exposure.gain.max(1) as f64)
++                    * f64::from(exposure.digital.max(0.01));
++                let next_ev = (next.lines as f64)
++                    * (next.gain.max(1) as f64)
++                    * f64::from(next.digital.max(0.01));
++                let ev_ratio = if prev_ev > 0.0 { next_ev / prev_ev } else { 1.0 };
+                 exposure = next;
                  device
                      .expose(exposure.lines, exposure.gain)
                      .map_err(failed)?;
-+                if let Some(af) = &mut af {
++                // Only suppress contrast-drop rescan on meaningful exposure jumps (>5%).
++                if !(0.95..=1.05).contains(&ev_ratio)
++                    && let Some(af) = &mut af
++                {
 +                    af.on_exposure_change();
 +                }
                  since_exposure = 0;

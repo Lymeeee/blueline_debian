@@ -1,3 +1,3 @@
-# Allow unprivileged user processes to drive CS40L20 haptics
-SUBSYSTEM=="leds", KERNEL=="vibrator", RUN+="/bin/chmod 0666 /sys/class/leds/vibrator/brightness"
-SUBSYSTEM=="i2c", KERNEL=="5-0043", RUN+="/bin/chmod 0666 /sys/bus/i2c/devices/5-0043/cp_trigger_index /sys/bus/i2c/devices/5-0043/cp_dig_scale /sys/bus/i2c/devices/5-0043/dig_scale /sys/bus/i2c/devices/5-0043/f0_stored"
+# Allow plugdev users (debian) to drive CS40L20 haptics without exposing calibration (f0_stored)
+SUBSYSTEM=="leds", KERNEL=="vibrator", RUN+="/bin/sh -c 'for f in brightness duration activate; do [ -e /sys/class/leds/vibrator/$f ] && chgrp plugdev /sys/class/leds/vibrator/$f && chmod 0664 /sys/class/leds/vibrator/$f; done'"
+SUBSYSTEM=="i2c", KERNEL=="5-0043", RUN+="/bin/sh -c 'for f in cp_trigger_index cp_dig_scale dig_scale; do [ -e /sys/bus/i2c/devices/5-0043/$f ] && chgrp plugdev /sys/bus/i2c/devices/5-0043/$f && chmod 0664 /sys/bus/i2c/devices/5-0043/$f; done'"

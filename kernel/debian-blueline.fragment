@@ -58,5 +58,10 @@ CONFIG_PM_DEBUG=y
 # Bind 793000.rng (qcom,prng-ee) so gcc isn't held unsynced by it and provide HW entropy
 CONFIG_HW_RANDOM_QCOM=y
 
+# Enable LED transient trigger required by cs40l20 haptics default_trigger="transient"
+CONFIG_LEDS_TRIGGER_TRANSIENT=y
+
 # Pixel 3 rear camera (IMX363) closed-loop VCM autofocus actuator (LC898219XI)
+# and front 1x camera (IMX355 @ 0x10) VCM autofocus actuator (AK7375 @ cci_i2c1 0x0c)
 CONFIG_VIDEO_LC898219XI=m
+CONFIG_VIDEO_AK7375=m

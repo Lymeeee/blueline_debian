@@ -40,6 +40,14 @@ ln -sf functions/ncm.usb0 configs/c.1/
 
 echo "${UDC}" > UDC
 
+# Allow dwc3-qcom controllers to enter runtime suspend when no host is attached
+for ctrl in \
+  /sys/bus/platform/devices/a6f8800.usb/a600000.usb/power/control \
+  /sys/bus/platform/devices/a6f8800.usb/power/control
+do
+  [ -w "${ctrl}" ] && printf 'auto\n' > "${ctrl}" 2>/dev/null || true
+done
+
 sleep 1
 if ip link show usb0 >/dev/null 2>&1; then
   ip addr replace 172.16.42.1/24 dev usb0

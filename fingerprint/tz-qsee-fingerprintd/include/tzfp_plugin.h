@@ -70,6 +70,9 @@ struct tzfp_plugin {
 	/* Management */
 	int (*get_enrolled_fids)(int qsee_fd, const char *user, uint32_t *fids, int max_fids, int *count);
 	int (*delete_fid)(int qsee_fd, const char *user, uint32_t fid);
+
+	/* Optional: wake blocking wait in enroll_step/verify_step immediately on stop */
+	void (*cancel)(void);
 };
 
 typedef const struct tzfp_plugin *(*tzfp_plugin_init_fn)(void);

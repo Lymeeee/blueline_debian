@@ -9,6 +9,7 @@
  */
 
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <glib.h>
@@ -19,13 +20,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
 
 #include "tzfp_plugin.h"
 #include "uapi/qseecom_mobile.h"
 
-#define BLUELINE_GPIOCHIP	"/dev/gpiochip2"
+#define BLUELINE_GPIOCHIP_FALLBACK	"/dev/gpiochip2"
 #define BLUELINE_GPIO_RST	7
 #define BLUELINE_GPIO_IRQ	121
 
@@ -91,6 +93,7 @@ struct fpc_state {
 	int chip_fd;
 	int rst_fd;
 	int irq_fd;
+	int cancel_fd;
 	bool armed_for_touch;
 	bool wait_finger_lift;
 };
@@ -100,7 +103,63 @@ static struct fpc_state s_fpc = {
 	.chip_fd = -1,
 	.rst_fd = -1,
 	.irq_fd = -1,
+	.cancel_fd = -1,
 };
+
+static int open_tlmm_gpiochip(void)
+{
+	DIR *dir = opendir("/dev");
+	struct dirent *ent;
+	char path[64];
+
+	if (dir) {
+		while ((ent = readdir(dir)) != NULL) {
+			struct gpiochip_info info;
+			int fd;
+
+			if (strncmp(ent->d_name, "gpiochip", 8) != 0)
+				continue;
+			snprintf(path, sizeof(path), "/dev/%s", ent->d_name);
+			fd = open(path, O_RDWR | O_CLOEXEC);
+			if (fd < 0)
+				continue;
+			memset(&info, 0, sizeof(info));
+			if (ioctl(fd, GPIO_GET_CHIPINFO_IOCTL, &info) == 0 &&
+			    (strstr(info.label, "1000000.pinctrl") ||
+			     strstr(info.label, "pinctrl") ||
+			     info.lines >= 150)) {
+				g_message("blueline_fpc: using TLMM GPIO chip %s (label='%s', lines=%u)",
+					  path, info.label, info.lines);
+				closedir(dir);
+				return fd;
+			}
+			close(fd);
+		}
+		closedir(dir);
+	}
+
+	return open(BLUELINE_GPIOCHIP_FALLBACK, O_RDWR | O_CLOEXEC);
+}
+
+static void cancel_drain(void)
+{
+	uint64_t val;
+
+	if (s_fpc.cancel_fd < 0)
+		return;
+	while (read(s_fpc.cancel_fd, &val, sizeof(val)) > 0)
+		;
+}
+
+static void blueline_cancel(void)
+{
+	uint64_t one = 1;
+
+	if (s_fpc.cancel_fd >= 0) {
+		ssize_t unused = write(s_fpc.cancel_fd, &one, sizeof(one));
+		(void)unused;
+	}
+}
 
 static int gpio_open_lines(void)
 {
@@ -109,10 +168,19 @@ static int gpio_open_lines(void)
 	if (s_fpc.chip_fd >= 0)
 		return 0;
 
-	s_fpc.chip_fd = open(BLUELINE_GPIOCHIP, O_RDWR | O_CLOEXEC);
+	s_fpc.chip_fd = open_tlmm_gpiochip();
 	if (s_fpc.chip_fd < 0) {
-		g_warning("blueline_fpc: failed to open %s: %s",
-			  BLUELINE_GPIOCHIP, strerror(errno));
+		g_warning("blueline_fpc: failed to open TLMM gpiochip: %s",
+			  strerror(errno));
+		return -errno;
+	}
+
+	s_fpc.cancel_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (s_fpc.cancel_fd < 0) {
+		g_warning("blueline_fpc: failed to create cancel eventfd: %s",
+			  strerror(errno));
+		close(s_fpc.chip_fd);
+		s_fpc.chip_fd = -1;
 		return -errno;
 	}
 
@@ -125,7 +193,9 @@ static int gpio_open_lines(void)
 	if (ioctl(s_fpc.chip_fd, GPIO_V2_GET_LINE_IOCTL, &req) < 0) {
 		g_warning("blueline_fpc: failed to request RST GPIO %d: %s",
 			  BLUELINE_GPIO_RST, strerror(errno));
+		close(s_fpc.cancel_fd);
 		close(s_fpc.chip_fd);
+		s_fpc.cancel_fd = -1;
 		s_fpc.chip_fd = -1;
 		return -errno;
 	}
@@ -141,8 +211,10 @@ static int gpio_open_lines(void)
 		g_warning("blueline_fpc: failed to request IRQ GPIO %d: %s",
 			  BLUELINE_GPIO_IRQ, strerror(errno));
 		close(s_fpc.rst_fd);
+		close(s_fpc.cancel_fd);
 		close(s_fpc.chip_fd);
 		s_fpc.rst_fd = -1;
+		s_fpc.cancel_fd = -1;
 		s_fpc.chip_fd = -1;
 		return -errno;
 	}
@@ -159,6 +231,10 @@ static void gpio_close_lines(void)
 	if (s_fpc.rst_fd >= 0) {
 		close(s_fpc.rst_fd);
 		s_fpc.rst_fd = -1;
+	}
+	if (s_fpc.cancel_fd >= 0) {
+		close(s_fpc.cancel_fd);
+		s_fpc.cancel_fd = -1;
 	}
 	if (s_fpc.chip_fd >= 0) {
 		close(s_fpc.chip_fd);
@@ -303,18 +379,25 @@ static void fpc_store_db(int qsee_fd)
 
 static int fpc_wait_for_touch(int qsee_fd, int timeout_ms)
 {
-	struct pollfd pfd = { .fd = s_fpc.irq_fd, .events = POLLIN };
+	struct pollfd pfds[2] = {
+		{ .fd = s_fpc.irq_fd, .events = POLLIN },
+		{ .fd = s_fpc.cancel_fd, .events = POLLIN },
+	};
 	int32_t ta_st = 0;
 	int ret;
 
-	/* If previous step just captured a finger, wait briefly for lift */
+	/* If previous step just captured a finger, wait briefly for lift (cancellable) */
 	if (s_fpc.wait_finger_lift) {
 		ret = fpc_cmd88(qsee_fd, FPC_GRP_SENSOR, FPC_CMD_CHECK_FINGER_LOST, 0, NULL, &ta_st);
 		if (ret == 0 && ta_st == 0) {
 			s_fpc.wait_finger_lift = false;
 			s_fpc.armed_for_touch = false;
 		} else {
-			usleep(50000);
+			struct pollfd cpfd = { .fd = s_fpc.cancel_fd, .events = POLLIN };
+			if (poll(&cpfd, 1, 50) > 0 && (cpfd.revents & POLLIN)) {
+				cancel_drain();
+				return -ECANCELED;
+			}
 			return -EAGAIN;
 		}
 	}
@@ -333,13 +416,23 @@ static int fpc_wait_for_touch(int qsee_fd, int timeout_ms)
 		s_fpc.armed_for_touch = true;
 	}
 
-	/* Check if IRQ is already high or wait for rising edge */
+	/* Check if already cancelled before blocking */
+	if (poll(&pfds[1], 1, 0) > 0 && (pfds[1].revents & POLLIN)) {
+		cancel_drain();
+		return -ECANCELED;
+	}
+
+	/* Check if IRQ is already high or block until rising edge / cancel */
 	if (gpio_get_irq() <= 0) {
-		ret = poll(&pfd, 1, timeout_ms);
+		ret = poll(pfds, 2, timeout_ms);
 		if (ret == 0)
 			return -EAGAIN;
 		if (ret < 0)
 			return (errno == EINTR) ? -EAGAIN : -errno;
+		if (pfds[1].revents & POLLIN) {
+			cancel_drain();
+			return -ECANCELED;
+		}
 		gpio_drain_irq();
 	}
 
@@ -625,6 +718,7 @@ static int blueline_enroll_start(int qsee_fd, const char *user, const char *fing
 	(void)finger;
 	s_fpc.armed_for_touch = false;
 	s_fpc.wait_finger_lift = false;
+	cancel_drain();
 
 	fpc_cmd88(qsee_fd, FPC_GRP_BIO, FPC_CMD_SET_GID, FPC_DEFAULT_GID, NULL, &ta_st);
 	if (blueline_authorize_enrol(qsee_fd) != 0)
@@ -645,7 +739,7 @@ static int blueline_enroll_step(int qsee_fd, int *stages_remaining)
 	int32_t ta_st = 0;
 	int ret;
 
-	ret = fpc_wait_for_touch(qsee_fd, 200);
+	ret = fpc_wait_for_touch(qsee_fd, -1);
 	if (ret != 0)
 		return ret;
 
@@ -705,6 +799,7 @@ static int blueline_verify_start(int qsee_fd, const char *user)
 	(void)user;
 	s_fpc.armed_for_touch = false;
 	s_fpc.wait_finger_lift = false;
+	cancel_drain();
 	return 0;
 }
 
@@ -719,7 +814,7 @@ static int blueline_verify_step(int qsee_fd, uint32_t *matched_fid, bool *matche
 	*matched = false;
 	*matched_fid = 0;
 
-	ret = fpc_wait_for_touch(qsee_fd, 200);
+	ret = fpc_wait_for_touch(qsee_fd, -1);
 	if (ret != 0)
 		return ret;
 
@@ -825,6 +920,7 @@ static const struct tzfp_plugin blueline_plugin = {
 	.verify_stop       = blueline_verify_stop,
 	.get_enrolled_fids = blueline_get_enrolled_fids,
 	.delete_fid        = blueline_delete_fid,
+	.cancel            = blueline_cancel,
 };
 
 const struct tzfp_plugin *tzfp_plugin_init(void)

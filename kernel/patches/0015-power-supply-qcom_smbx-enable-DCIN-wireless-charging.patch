@@ -98,17 +98,24 @@ index 45eacbc..3043a49 100644
  	}
  
  	rc = regmap_bulk_read(chip->regmap,
-@@ -538,8 +582,21 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
+@@ -538,8 +582,28 @@ static int smb_set_current_limit(struct smb_chip *chip, unsigned int val)
  {
  	unsigned char val_raw;
  	unsigned int icl_opt;
 +	int usb_online = 0, dc_online = 0;
  	int rc;
  
-+	smb_get_prop_usb_online(chip, &usb_online);
-+	smb_get_prop_dc_online(chip, &dc_online);
++	rc = smb_get_prop_usb_online(chip, &usb_online);
++	if (rc < 0)
++		return rc;
 +
-+	if (!usb_online && dc_online) {
++	rc = smb_get_prop_dc_online(chip, &dc_online);
++	if (rc < 0)
++		return rc;
++
++	if (!usb_online) {
++		if (!dc_online)
++			return -ENODEV;
 +		if (val > 1500000)
 +			val = 1500000;
 +		val_raw = val / CURRENT_SCALE_FACTOR;

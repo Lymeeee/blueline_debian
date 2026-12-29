@@ -1,0 +1,105 @@
+From: Lyme <lyme@blueline>
+Subject: [PATCH] Input: stmfts: avoid SLEEP_IN/SLEEP_OUT race on resume and retry power-on
+
+On Google Pixel 3 (blueline, STMFTS5), stmfts_resume() called
+stmfts_power_on() which unconditionally sent STMFTS_SLEEP_IN immediately
+followed (with zero delay) by stmfts_runtime_resume() -> STMFTS_SLEEP_OUT.
+Additionally, if the controller missed the reset completion once after
+s2idle wake (-ETIMEDOUT), stmfts_resume() left the touchscreen powered off
+until userspace reloaded the module.
+
+Skip STMFTS_SLEEP_IN during resume when the input device is already enabled,
+and retry power-on once on -ETIMEDOUT after a short settle delay.
+
+---
+ drivers/input/touchscreen/stmfts.c | 38 ++++++++++++++++++++++++++++----------
+ 1 file changed, 28 insertions(+), 10 deletions(-)
+
+diff --git a/drivers/input/touchscreen/stmfts.c b/drivers/input/touchscreen/stmfts.c
+index 111111111111..222222222222 100644
+--- a/drivers/input/touchscreen/stmfts.c
++++ b/drivers/input/touchscreen/stmfts.c
+@@ -914,7 +914,7 @@ static int stmfts_configure(struct stmfts_data *sdata)
+ 	return 0;
+ }
+ 
+-static int stmfts_power_on(struct stmfts_data *sdata)
++static int __stmfts_power_on(struct stmfts_data *sdata, bool sleep_in)
+ {
+ 	unsigned int timeout;
+ 	int err;
+@@ -968,11 +968,13 @@ static int stmfts_power_on(struct stmfts_data *sdata)
+ 	if (err)
+ 		goto err_disable_irq;
+ 
+-	/*
+-	 * At this point no one is using the touchscreen
+-	 * and I don't really care about the return value
+-	 */
+-	(void)i2c_smbus_write_byte(sdata->client, STMFTS_SLEEP_IN);
++	if (sleep_in) {
++		/*
++		 * At this point no one is using the touchscreen
++		 * and I don't really care about the return value
++		 */
++		(void)i2c_smbus_write_byte(sdata->client, STMFTS_SLEEP_IN);
++	}
+ 
+ 	return 0;
+ 
+@@ -983,6 +985,11 @@ err_disable_irq:
+ 	return err;
+ }
+ 
++static int stmfts_power_on(struct stmfts_data *sdata)
++{
++	return __stmfts_power_on(sdata, true);
++}
++
+ static int stmfts5_configure(struct stmfts_data *sdata)
+ {
+ 	u8 event[STMFTS_EVENT_SIZE];
+@@ -1344,6 +1351,7 @@ static int stmfts_resume(struct device *dev)
+ {
+ 	struct stmfts_data *sdata = dev_get_drvdata(dev);
+ 	int err;
++	bool enabled;
+ 
+ 	if (sdata->gesture_input && device_may_wakeup(dev)) {
+ 		guard(mutex)(&sdata->input->mutex);
+@@ -1355,19 +1363,29 @@ static int stmfts_resume(struct device *dev)
+ 		return stmfts_start_scan(sdata);
+ 	}
+ 
+-	err = stmfts_power_on(sdata);
++	guard(mutex)(&sdata->input->mutex);
++	enabled = input_device_enabled(sdata->input);
++
++	/*
++	 * Skip STMFTS_SLEEP_IN when the input device is already active to avoid
++	 * racing an immediate STMFTS_SLEEP_OUT on STMFTS5, and retry once if
++	 * the controller misses its first reset-ready event after s2idle.
++	 */
++	err = __stmfts_power_on(sdata, !enabled);
++	if (err == -ETIMEDOUT) {
++		dev_warn(dev, "stmfts resume power-on timed out, retrying once\n");
++		msleep(20);
++		err = __stmfts_power_on(sdata, !enabled);
++	}
+ 	if (err)
+ 		return err;
+ 
+ 	/*
+-	 * stmfts_power_on() leaves the controller in sleep mode. If the
+-	 * input device is open, runtime PM still considers the device
++	 * If the input device is open, runtime PM still considers the device
+ 	 * active and will not wake it up again, so redo the runtime
+ 	 * resume sequence and re-enable scanning here.
+ 	 */
+-	guard(mutex)(&sdata->input->mutex);
+-
+-	if (!input_device_enabled(sdata->input))
++	if (!enabled)
+ 		return 0;
+ 
+ 	err = stmfts_runtime_resume(dev);

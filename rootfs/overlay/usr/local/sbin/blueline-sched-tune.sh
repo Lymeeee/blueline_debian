@@ -34,5 +34,7 @@ pin_irq() {
 pin_irq "gpu-irq" 4
 pin_irq "stmfts_irq" 5
 pin_irq "888000.i2c" 5
+pin_irq "dpu_irq" 6
+pin_irq "mdss" 6
 
 exit 0

@@ -13,24 +13,33 @@ done
 
 if [ -n "$MODEM_STATE" ]; then
   stable=0
+  wlfw_stable=0
   i=0
+  has_qrtr=0
+  command -v qrtr-lookup >/dev/null 2>&1 && has_qrtr=1
   while [ "$i" -lt 45 ]; do
     state="$(cat "$MODEM_STATE" 2>/dev/null || true)"
     if [ "$state" = "running" ]; then
       stable=$((stable + 1))
-      if [ "$stable" -ge 10 ]; then
-        if ! command -v qrtr-lookup >/dev/null 2>&1 || qrtr-lookup 2>/dev/null | grep -q '^[[:space:]]*69[[:space:]]'; then
-          break
+      if [ "$has_qrtr" -eq 1 ]; then
+        if qrtr-lookup 2>/dev/null | grep -q '^[[:space:]]*69[[:space:]]'; then
+          wlfw_stable=$((wlfw_stable + 1))
+          [ "$wlfw_stable" -ge 3 ] && break
+        else
+          wlfw_stable=0
         fi
+      elif [ "$stable" -ge 10 ]; then
+        break
       fi
     else
       stable=0
+      wlfw_stable=0
     fi
     sleep 1
     i=$((i + 1))
   done
 else
-  sleep 10
+  sleep 5
 fi
 
 if [ -d /sys/class/net/wlan0 ]; then

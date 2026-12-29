@@ -1586,6 +1586,7 @@ static void cs40l2x_create_led(struct cs40l2x_private *cs40l2x)
 	ret = sysfs_create_group(&cs40l2x->dev->kobj, &cs40l2x_dev_attr_group);
 	if (ret) {
 		dev_err(dev, "Failed to create sysfs group: %d\n", ret);
+		led_classdev_unregister(led_dev);
 		return;
 	}
 }
@@ -2960,8 +2961,11 @@ static int cs40l2x_i2c_probe(struct i2c_client *i2c_client)
 
 	cs40l2x->reset_gpio = devm_gpiod_get_optional(dev, "reset",
 			GPIOD_OUT_LOW);
-	if (IS_ERR(cs40l2x->reset_gpio))
-		return PTR_ERR(cs40l2x->reset_gpio);
+	if (IS_ERR(cs40l2x->reset_gpio)) {
+		ret = PTR_ERR(cs40l2x->reset_gpio);
+		regulator_bulk_disable(cs40l2x->num_supplies, cs40l2x->supplies);
+		return ret;
+	}
 
 	/* satisfy reset pulse width specification (with margin) */
 	usleep_range(2000, 2100);

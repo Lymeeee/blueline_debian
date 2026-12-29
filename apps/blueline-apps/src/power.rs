@@ -137,6 +137,70 @@ fn write_hdr_enabled(enabled: bool) -> Result<(), String> {
     }
 }
 
+fn collect_metrics(tcpm_dir: &mut Option<PathBuf>, limit_pct: i32) -> PowerMetrics {
+    if tcpm_dir.is_none() {
+        *tcpm_dir = find_tcpm_dir();
+    }
+
+    let batt = Path::new(BATTERY_DIR);
+    let capacity = read_i64(batt.join("capacity"), -1) as i32;
+    let status = read_text(batt.join("status"));
+    let voltage_v = read_i64(batt.join("voltage_now"), 0) as f64 / 1_000_000.0;
+    let current_ma = read_i64(batt.join("current_now"), 0) as f64 / 1_000.0;
+    let power_w = voltage_v * (current_ma / 1_000.0);
+    let temp_c = read_i64(batt.join("temp"), 0) as f64 / 10.0;
+
+    let mut mode = parse_charge_behaviour(&read_text(CHARGE_BEHAVIOUR_PATH));
+    if limit_pct > 0 && capacity >= 0 {
+        if capacity >= limit_pct && mode != "inhibit-charge" {
+            if write_mode("inhibit-charge").is_ok() {
+                mode = "inhibit-charge".to_owned();
+            }
+        } else if capacity <= limit_pct - 5 && mode != "auto" {
+            if write_mode("auto").is_ok() {
+                mode = "auto".to_owned();
+            }
+        }
+    }
+
+    let pd_text = if let Some(tcpm) = tcpm_dir.as_ref() {
+        if read_i64(tcpm.join("online"), 0) != 0 {
+            let v = read_i64(tcpm.join("voltage_now"), 0) as f64 / 1_000_000.0;
+            let a = read_i64(tcpm.join("current_now"), 0) as f64 / 1_000_000.0;
+            format!("{v:.1} V / {a:.2} A")
+        } else {
+            "未接入".to_owned()
+        }
+    } else {
+        "未接入".to_owned()
+    };
+
+    let wl = Path::new(WIRELESS_DIR);
+    let wireless_text = if wl.is_dir() && read_i64(wl.join("online"), 0) != 0 {
+        let v = read_i64(wl.join("voltage_now"), 0) as f64 / 1_000_000.0;
+        let a = read_i64(wl.join("current_now"), 0) as f64 / 1_000_000.0;
+        if v > 0.0 || a > 0.0 {
+            format!("{v:.1} V / {a:.2} A")
+        } else {
+            "在线".to_owned()
+        }
+    } else {
+        "离线".to_owned()
+    };
+
+    PowerMetrics {
+        capacity,
+        status,
+        voltage_v,
+        current_ma,
+        power_w,
+        temp_c,
+        mode,
+        pd_text,
+        wireless_text,
+    }
+}
+
 pub struct PowerView {
     look: Look,
     font: Font,
@@ -154,19 +218,37 @@ impl PowerView {
     pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
         let look = Look::load();
         let font = gpui::font(look.font_family(&cx.text_system().all_font_names()));
-        let mut view = Self {
+        let view = Self {
             look,
             font,
             focus_handle: cx.focus_handle(),
             scroll_handle: ScrollHandle::new(),
-            tcpm_dir: find_tcpm_dir(),
+            tcpm_dir: None,
             limit_pct: 0,
-            hdr_enabled: read_hdr_enabled(),
+            hdr_enabled: None,
             metrics: PowerMetrics::default(),
             notice: None,
             notice_gen: 0,
         };
-        view.refresh_metrics();
+
+        // Initial asynchronous load of sysfs power metrics and HDR status
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let (tcpm_dir, metrics, hdr_enabled) = cx
+                .background_spawn(async {
+                    let mut tcpm = find_tcpm_dir();
+                    let m = collect_metrics(&mut tcpm, 0);
+                    let hdr = read_hdr_enabled();
+                    (tcpm, m, hdr)
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.tcpm_dir = tcpm_dir;
+                v.metrics = metrics;
+                v.hdr_enabled = hdr_enabled;
+                cx.notify();
+            });
+        })
+        .detach();
 
         // Watch Denial theme/settings changes
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
@@ -192,15 +274,27 @@ impl PowerView {
         })
         .detach();
 
-        // 1-second metrics polling loop
+        // 1-second metrics polling loop (sysfs I/O runs off UI thread)
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_secs(1))
                     .await;
+                let Ok((mut tcpm_dir, limit_pct)) =
+                    this.update(cx, |v, _| (v.tcpm_dir.clone(), v.limit_pct))
+                else {
+                    return;
+                };
+                let (tcpm_dir, metrics) = cx
+                    .background_spawn(async move {
+                        let m = collect_metrics(&mut tcpm_dir, limit_pct);
+                        (tcpm_dir, m)
+                    })
+                    .await;
                 if this
                     .update(cx, |v, cx| {
-                        v.refresh_metrics();
+                        v.tcpm_dir = tcpm_dir;
+                        v.metrics = metrics;
                         cx.notify();
                     })
                     .is_err()
@@ -247,84 +341,45 @@ impl PowerView {
     }
 
     fn set_hdr(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        match write_hdr_enabled(enabled) {
-            Ok(()) => {
-                self.hdr_enabled = Some(enabled);
-                let msg = if enabled {
-                    "已开启 HDR"
-                } else {
-                    "已关闭 HDR"
-                };
-                self.show_notice(msg.to_owned(), false, cx);
-            }
-            Err(err) => {
-                self.show_notice(format!("HDR 切换失败: {err}"), true, cx);
-            }
-        }
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = cx
+                .background_spawn(async move { write_hdr_enabled(enabled) })
+                .await;
+            let _ = this.update(cx, |v, cx| match res {
+                Ok(()) => {
+                    v.hdr_enabled = Some(enabled);
+                    let msg = if enabled {
+                        "已开启 HDR"
+                    } else {
+                        "已关闭 HDR"
+                    };
+                    v.show_notice(msg.to_owned(), false, cx);
+                }
+                Err(err) => {
+                    v.show_notice(format!("HDR 切换失败: {err}"), true, cx);
+                }
+            });
+        })
+        .detach();
     }
 
-    fn refresh_metrics(&mut self) {
-        if self.tcpm_dir.is_none() {
-            self.tcpm_dir = find_tcpm_dir();
-        }
-
-        let batt = Path::new(BATTERY_DIR);
-        let capacity = read_i64(batt.join("capacity"), -1) as i32;
-        let status = read_text(batt.join("status"));
-        let voltage_v = read_i64(batt.join("voltage_now"), 0) as f64 / 1_000_000.0;
-        let current_ma = read_i64(batt.join("current_now"), 0) as f64 / 1_000.0;
-        let power_w = voltage_v * (current_ma / 1_000.0);
-        let temp_c = read_i64(batt.join("temp"), 0) as f64 / 10.0;
-
-        let mut mode = parse_charge_behaviour(&read_text(CHARGE_BEHAVIOUR_PATH));
-        if self.limit_pct > 0 && capacity >= 0 {
-            if capacity >= self.limit_pct && mode != "inhibit-charge" {
-                if write_mode("inhibit-charge").is_ok() {
-                    mode = "inhibit-charge".to_owned();
-                }
-            } else if capacity <= self.limit_pct - 5 && mode != "auto" {
-                if write_mode("auto").is_ok() {
-                    mode = "auto".to_owned();
-                }
-            }
-        }
-
-        let pd_text = if let Some(tcpm) = &self.tcpm_dir {
-            if read_i64(tcpm.join("online"), 0) != 0 {
-                let v = read_i64(tcpm.join("voltage_now"), 0) as f64 / 1_000_000.0;
-                let a = read_i64(tcpm.join("current_now"), 0) as f64 / 1_000_000.0;
-                format!("{v:.1} V / {a:.2} A")
-            } else {
-                "未接入".to_owned()
-            }
-        } else {
-            "未接入".to_owned()
-        };
-
-        let wl = Path::new(WIRELESS_DIR);
-        let wireless_text = if wl.is_dir() && read_i64(wl.join("online"), 0) != 0 {
-            let v = read_i64(wl.join("voltage_now"), 0) as f64 / 1_000_000.0;
-            let a = read_i64(wl.join("current_now"), 0) as f64 / 1_000_000.0;
-            if v > 0.0 || a > 0.0 {
-                format!("{v:.1} V / {a:.2} A")
-            } else {
-                "在线".to_owned()
-            }
-        } else {
-            "离线".to_owned()
-        };
-
-        self.metrics = PowerMetrics {
-            capacity,
-            status,
-            voltage_v,
-            current_ma,
-            power_w,
-            temp_c,
-            mode,
-            pd_text,
-            wireless_text,
-        };
+    fn refresh_metrics_async(&mut self, cx: &mut Context<Self>) {
+        let mut tcpm_dir = self.tcpm_dir.clone();
+        let limit_pct = self.limit_pct;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let (tcpm_dir, metrics) = cx
+                .background_spawn(async move {
+                    let m = collect_metrics(&mut tcpm_dir, limit_pct);
+                    (tcpm_dir, m)
+                })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.tcpm_dir = tcpm_dir;
+                v.metrics = metrics;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn mode_row(
@@ -357,7 +412,7 @@ impl PowerView {
                 cx.stop_propagation();
                 this.limit_pct = 0;
                 this.set_mode(mode_key, title, cx);
-                this.refresh_metrics();
+                this.refresh_metrics_async(cx);
                 cx.notify();
             }))
             .child(radio_dot(&self.look, selected))
@@ -498,7 +553,7 @@ impl Render for PowerView {
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
                         this.limit_pct = pct;
-                        this.refresh_metrics();
+                        this.refresh_metrics_async(cx);
                         let msg = if pct == 0 {
                             "已关闭电量上限".to_owned()
                         } else {

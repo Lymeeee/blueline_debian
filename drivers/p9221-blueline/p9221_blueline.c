@@ -9,6 +9,7 @@
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -39,6 +40,8 @@
 #define P9221_COM_CHAN_RETRIES		5
 #define P9221_DC_ICL_BPP_UA		900000
 #define P9221_DC_ICL_EPP_UA		1100000
+#define P9221_ONLINE_CACHE_MS		500
+#define P9221_OFFLINE_CACHE_MS		2000
 
 struct p9221_dev {
 	struct i2c_client *client;
@@ -49,6 +52,11 @@ struct p9221_dev {
 	struct gpio_desc *slct_gpio;
 	struct mutex cmd_lock;
 	struct delayed_work dcin_work;
+	bool online_cached;
+	bool cache_valid;
+	bool epp_recheck_pending;
+	unsigned int irq_err_count;
+	unsigned long last_probe_jiffies;
 };
 
 static const struct regmap_config p9221_regmap_config = {
@@ -108,12 +116,30 @@ static int p9221_clear_interrupts(struct p9221_dev *p, u16 mask)
 	return ret;
 }
 
-static bool p9221_is_online(struct p9221_dev *p)
+static bool p9221_probe_online(struct p9221_dev *p)
 {
 	u16 chip_id = 0;
+	bool online;
 
-	return p9221_read16(p, P9221_CHIP_ID_REG, &chip_id) == 0 &&
-	       chip_id == P9221_CHIP_ID;
+	online = p9221_read16(p, P9221_CHIP_ID_REG, &chip_id) == 0 &&
+		 chip_id == P9221_CHIP_ID;
+	p->online_cached = online;
+	p->last_probe_jiffies = jiffies;
+	p->cache_valid = true;
+	return online;
+}
+
+static bool p9221_is_online(struct p9221_dev *p)
+{
+	if (p->cache_valid) {
+		unsigned long ttl = msecs_to_jiffies(p->online_cached ?
+						     P9221_ONLINE_CACHE_MS :
+						     P9221_OFFLINE_CACHE_MS);
+		if (time_before(jiffies, p->last_probe_jiffies + ttl))
+			return p->online_cached;
+	}
+
+	return p9221_probe_online(p);
 }
 
 static void p9221_dcin_work(struct work_struct *work)
@@ -123,9 +149,11 @@ static void p9221_dcin_work(struct work_struct *work)
 	struct power_supply *chg_psy;
 	union power_supply_propval prop;
 	unsigned int mode = 0;
+	bool is_epp = false;
 	int icl_ua = P9221_DC_ICL_BPP_UA;
 
-	if (!p9221_is_online(p)) {
+	if (!p9221_probe_online(p)) {
+		p->epp_recheck_pending = false;
 		power_supply_changed(p->psy);
 		return;
 	}
@@ -133,8 +161,10 @@ static void p9221_dcin_work(struct work_struct *work)
 	regmap_write(p->regmap, P9221R5_ILIM_SET_REG, P9221R5_ILIM_SET_MAX);
 
 	if (!regmap_read(p->regmap, P9221R5_SYSTEM_MODE_REG, &mode) &&
-	    (mode & P9221R5_SYSTEM_MODE_EXTENDED))
+	    (mode & P9221R5_SYSTEM_MODE_EXTENDED)) {
+		is_epp = true;
 		icl_ua = P9221_DC_ICL_EPP_UA;
+	}
 
 	chg_psy = power_supply_get_by_name("pmi8998-charger");
 	if (chg_psy) {
@@ -149,6 +179,15 @@ static void p9221_dcin_work(struct work_struct *work)
 			power_supply_changed(chg_psy);
 		}
 		power_supply_put(chg_psy);
+	}
+
+	/* Re-check once after 2s in case Qi EPP 9V negotiation completes later */
+	if (!is_epp && p->epp_recheck_pending) {
+		p->epp_recheck_pending = false;
+		mod_delayed_work(system_wq, &p->dcin_work,
+				 msecs_to_jiffies(2000));
+	} else {
+		p->epp_recheck_pending = false;
 	}
 
 	power_supply_changed(p->psy);
@@ -170,10 +209,11 @@ static int p9221_get_property(struct power_supply *psy,
 			      union power_supply_propval *val)
 {
 	struct p9221_dev *p = power_supply_get_drvdata(psy);
-	bool online = p9221_is_online(p);
+	bool online;
 	u16 raw16 = 0;
 	unsigned int mode = 0;
 
+	/* Static metadata does not need I2C bus wakeups */
 	switch (psp) {
 	case POWER_SUPPLY_PROP_MANUFACTURER:
 		val->strval = "IDT/Renesas";
@@ -181,6 +221,13 @@ static int p9221_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_MODEL_NAME:
 		val->strval = "P9221-R Wireless Charger";
 		return 0;
+	default:
+		break;
+	}
+
+	online = p9221_is_online(p);
+
+	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
 	case POWER_SUPPLY_PROP_PRESENT:
 		val->intval = online ? 1 : 0;
@@ -219,16 +266,25 @@ static irqreturn_t p9221_irq_handler(int irq, void *data)
 	u16 irq_src = 0;
 	int ret;
 
+	p->cache_valid = false;
 	ret = p9221_read16(p, P9221_INT_REG, &irq_src);
 	if (ret) {
-		/* Pad lifted off or brownout; throttle level-triggered line */
-		msleep(20);
+		/* Pad lifted off or brownout; throttle level-triggered line with backoff */
+		unsigned int delay_ms = min_t(unsigned int, 20U << min(p->irq_err_count, 3U), 200U);
+		p->irq_err_count++;
+		p->online_cached = false;
+		p->last_probe_jiffies = jiffies;
+		p->cache_valid = true;
+		msleep(delay_ms);
 		power_supply_changed(p->psy);
 		return IRQ_HANDLED;
 	}
 
+	p->irq_err_count = 0;
+
 	if (irq_src) {
 		p9221_clear_interrupts(p, irq_src);
+		p->epp_recheck_pending = true;
 		mod_delayed_work(system_wq, &p->dcin_work,
 				 msecs_to_jiffies(500));
 	} else {
@@ -251,7 +307,6 @@ static int p9221_probe(struct i2c_client *client)
 {
 	struct power_supply_config psy_cfg = {};
 	struct p9221_dev *p;
-	u16 chip_id = 0;
 	u16 irq_src = 0;
 	int ret;
 
@@ -292,13 +347,13 @@ static int p9221_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-	if (p9221_read16(p, P9221_CHIP_ID_REG, &chip_id) == 0 &&
-	    chip_id == P9221_CHIP_ID) {
+	if (p9221_probe_online(p)) {
 		if (!p9221_read16(p, P9221_INT_REG, &irq_src) && irq_src)
 			p9221_clear_interrupts(p, irq_src);
+		p->epp_recheck_pending = true;
 		mod_delayed_work(system_wq, &p->dcin_work,
 				 msecs_to_jiffies(500));
-		dev_info(&client->dev, "P9221 wireless charger online (chip_id=0x%04x)\n", chip_id);
+		dev_info(&client->dev, "P9221 wireless charger online\n");
 	} else {
 		dev_info(&client->dev, "P9221 wireless charger registered (standby until placed on pad)\n");
 	}

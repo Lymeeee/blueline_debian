@@ -12,7 +12,7 @@ index 42d0a52..81d14e9 100644
  
  #include <drm/drm_atomic.h>
  #include <drm/drm_blend.h>
-@@ -844,6 +847,154 @@ static void _dpu_crtc_get_gc_lut(struct drm_crtc_state *state,
+@@ -844,6 +847,156 @@ static void _dpu_crtc_get_gc_lut(struct drm_crtc_state *state,
  	gc_lut->flags = 0;
  }
  
@@ -154,7 +154,9 @@ index 42d0a52..81d14e9 100644
 +			dpu_dsi_hdr_saved_bl = bd->props.brightness;
 +		backlight_device_set_brightness(bd, bd->props.max_brightness);
 +	} else if (dpu_dsi_hdr_saved_bl >= 0) {
-+		backlight_device_set_brightness(bd, dpu_dsi_hdr_saved_bl);
++		/* Preserve user manual brightness adjustments made during HDR */
++		if (bd->props.brightness == bd->props.max_brightness)
++			backlight_device_set_brightness(bd, dpu_dsi_hdr_saved_bl);
 +		dpu_dsi_hdr_saved_bl = -1;
 +	}
 +
@@ -213,7 +215,19 @@ index 42d0a52..81d14e9 100644
  				dspp->ops.setup_gc(dspp, gc_lut);
  				kfree(gc_lut);
  			}
-@@ -1423,7 +1590,8 @@ static struct msm_display_topology dpu_crtc_get_topology(
+@@ -1199,6 +1375,11 @@ static void dpu_crtc_disable(struct drm_crtc *crtc,
+ 
+ 	DRM_DEBUG_KMS("crtc%d\n", crtc->base.id);
+ 
++#if IS_REACHABLE(CONFIG_BACKLIGHT_CLASS_DEVICE)
++	if (_dpu_crtc_state_has_dsi(old_crtc_state))
++		cancel_work_sync(&dpu_dsi_hdr_bl_work);
++#endif
++
+ 	/* If disable is triggered while in self refresh mode,
+ 	 * reset the encoder software state so that in enable
+ 	 * it won't trigger a warn while assigning crtc.
+@@ -1423,7 +1604,8 @@ static struct msm_display_topology dpu_crtc_get_topology(
  	else
  		topology.num_lm = 1;
  

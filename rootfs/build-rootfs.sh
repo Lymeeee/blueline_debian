@@ -317,7 +317,12 @@ systemctl enable ssh || true
 systemctl enable systemd-timesyncd.service || true
 systemctl enable systemd-resolved.service || true
 systemctl enable NetworkManager || true
-systemctl enable ModemManager || true
+if [ "${PROFILE}" != "denial" ]; then
+  systemctl enable ModemManager || true
+else
+  systemctl disable ModemManager || true
+  systemctl mask ModemManager || true
+fi
 systemctl enable zramswap || true
 systemctl enable blueline-usb-gadget.service || true
 systemctl enable blueline-resize-rootfs.service || true

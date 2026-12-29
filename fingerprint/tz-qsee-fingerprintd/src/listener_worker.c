@@ -54,20 +54,46 @@ static char s_storage_root[512];
  * Strips all directory traversal components and maps the basename directly
  * into s_storage_root (/var/lib/tz-qsee-fingerprintd/templates/<basename>).
  */
-static void sanitize_path(const char *in_path, char *out_path, size_t out_len)
+static void sanitize_path(const char *in_path, size_t max_in_len,
+			  char *out_path, size_t out_len)
 {
-	const char *base = in_path;
+	char tmp[257];
+	const char *base;
 	const char *p;
+	size_t n;
+
+	n = strnlen(in_path, max_in_len < sizeof(tmp) - 1 ? max_in_len : sizeof(tmp) - 1);
+	memcpy(tmp, in_path, n);
+	tmp[n] = '\0';
 
 	/* Strip leading directory components */
-	p = strrchr(in_path, '/');
+	base = tmp;
+	p = strrchr(tmp, '/');
 	if (p)
 		base = p + 1;
 
-	if (!base || base[0] == '\0')
+	if (!base[0] || strcmp(base, ".") == 0 || strcmp(base, "..") == 0)
 		base = "default_blob";
 
 	snprintf(out_path, out_len, "%s/%s", s_storage_root, base);
+}
+
+static ssize_t write_all(int fd, const uint8_t *data, size_t len)
+{
+	size_t done = 0;
+
+	while (done < len) {
+		ssize_t n = write(fd, data + done, len - done);
+		if (n < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (n == 0)
+			break;
+		done += (size_t)n;
+	}
+	return (ssize_t)done;
 }
 
 /**
@@ -148,7 +174,7 @@ static void *listener_fs_thread(void *arg)
 
 		switch (op) {
 		case 0x202: /* open */
-			sanitize_path(freq->path, safe_path, sizeof(safe_path));
+			sanitize_path(freq->path, sizeof(freq->path), safe_path, sizeof(safe_path));
 			if (stat(safe_path, &st) == 0) {
 				fresp->result = 1;
 				fresp->err_code = 0;
@@ -158,7 +184,7 @@ static void *listener_fs_thread(void *arg)
 			}
 			break;
 		case 0x206: /* creat */
-			sanitize_path(freq->path, safe_path, sizeof(safe_path));
+			sanitize_path(freq->path, sizeof(freq->path), safe_path, sizeof(safe_path));
 			fresp->result = 1;
 			fresp->err_code = 0;
 			break;
@@ -177,7 +203,7 @@ static void *listener_fs_thread(void *arg)
 			break;
 		case 0x20c: /* unlink */
 		case 0x213: /* remove */
-			sanitize_path(freq->path, safe_path, sizeof(safe_path));
+			sanitize_path(freq->path, sizeof(freq->path), safe_path, sizeof(safe_path));
 			unlink(safe_path);
 			fresp->result = 0;
 			fresp->err_code = 0;
@@ -251,7 +277,7 @@ static void *listener_gpfs_thread(void *arg)
 
 		cmd = *(uint32_t *)(buf + 0);
 		op_type = cmd & 3U;
-		sanitize_path((const char *)(buf + 4), safe_path, sizeof(safe_path));
+		sanitize_path((const char *)(buf + 4), 256, safe_path, sizeof(safe_path));
 
 		resp.listener_id = TZFP_LISTENER_GPFS_ID;
 		resp.buf_ptr = (uint64_t)(uintptr_t)buf;
@@ -304,7 +330,7 @@ static void *listener_gpfs_thread(void *arg)
 				ssize_t n;
 
 				lseek(file_fd, offset, SEEK_SET);
-				n = write(file_fd, buf + 272, size);
+				n = write_all(file_fd, buf + 272, size);
 				fsync(file_fd);
 				close(file_fd);
 				if (n < 0) {
