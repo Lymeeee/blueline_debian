@@ -241,6 +241,7 @@ jobs:
 
       - name: Build and package tz-qsee-fingerprintd + libssc + SSC iio-sensor-proxy
         if: ${{ steps.hw-daemons-cache.outputs.cache-hit != 'true' }}
+        shell: bash
         run: |
           set -euo pipefail
           SHORT_SHA="${GITHUB_SHA:0:7}"
