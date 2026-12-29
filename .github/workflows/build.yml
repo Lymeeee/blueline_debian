@@ -52,6 +52,8 @@ env:
   PHONEWAVE_REV: '7dd3d55e6484d76d381440a93c9bdc370cdacb9b'
   DROIDLOOM_VER: '0.1.0-67'
   DROIDLOOM_BASE_VER: '0.1.0-49'
+  LIBSSC_REV: 'cbc717593c6f7b8c3c1c8cf7530803e750ed3e65'
+  IIO_SENSOR_PROXY_REV: 'ca0d5b08bd647afc5f8ead3ce00a44018fbc633f'
 
 jobs:
   build-denial-apps:
@@ -212,6 +214,91 @@ jobs:
           path: out/droidloom/*.deb
           retention-days: 14
 
+  build-hw-daemons:
+    name: Build Hardware Daemons (tz-qsee-fingerprintd + SSC iio-sensor-proxy)
+    runs-on: ubuntu-24.04-arm
+    container: debian:trixie
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Restore cached hw-daemons .deb packages
+        id: hw-daemons-cache
+        uses: actions/cache@v4
+        with:
+          path: out/hw-daemons
+          key: blueline-hw-daemons-${{ env.LIBSSC_REV }}-${{ env.IIO_SENSOR_PROXY_REV }}-${{ hashFiles('fingerprint/tz-qsee-fingerprintd/**', 'packaging/hw-daemons/**') }}
+
+      - name: Install Debian Trixie build dependencies
+        if: ${{ steps.hw-daemons-cache.outputs.cache-hit != 'true' }}
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential meson ninja-build pkg-config git ca-certificates dpkg-dev zstd \
+            libglib2.0-dev libglib2.0-dev-bin libgudev-1.0-dev libqmi-glib-dev libqrtr-glib-dev \
+            libprotobuf-c-dev protobuf-c-compiler protobuf-compiler python3-dev \
+            libpolkit-gobject-1-dev libsystemd-dev systemd-dev systemd udev
+
+      - name: Build and package tz-qsee-fingerprintd + libssc + SSC iio-sensor-proxy
+        if: ${{ steps.hw-daemons-cache.outputs.cache-hit != 'true' }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+          DATE_VER="$(date -u +%Y.%m.%d)"
+          mkdir -p work/hw-daemons out/hw-daemons
+
+          echo "==> Building tz-qsee-fingerprintd..."
+          rm -rf fingerprint/tz-qsee-fingerprintd/build work/hw-daemons/tzfp-stage
+          meson setup fingerprint/tz-qsee-fingerprintd/build fingerprint/tz-qsee-fingerprintd \
+            --prefix=/usr --libdir=lib
+          ninja -C fingerprint/tz-qsee-fingerprintd/build
+          DESTDIR="${PWD}/work/hw-daemons/tzfp-stage" ninja -C fingerprint/tz-qsee-fingerprintd/build install
+
+          chmod +x packaging/hw-daemons/pack-tzfp-deb.sh
+          ./packaging/hw-daemons/pack-tzfp-deb.sh \
+            "0.1.0+${DATE_VER}-${SHORT_SHA}" \
+            out/hw-daemons \
+            fingerprint/tz-qsee-fingerprintd \
+            work/hw-daemons/tzfp-stage
+
+          echo "==> Building libssc (${LIBSSC_REV})..."
+          git init work/hw-daemons/libssc
+          git -C work/hw-daemons/libssc remote add origin https://codeberg.org/DylanVanAssche/libssc.git
+          git -C work/hw-daemons/libssc fetch --depth=1 origin "${LIBSSC_REV}"
+          git -C work/hw-daemons/libssc checkout FETCH_HEAD
+          meson setup work/hw-daemons/libssc/build work/hw-daemons/libssc \
+            --prefix=/usr --libdir=lib/aarch64-linux-gnu
+          ninja -C work/hw-daemons/libssc/build
+          ninja -C work/hw-daemons/libssc/build install
+          mkdir -p work/hw-daemons/ssc-stage
+          DESTDIR="${PWD}/work/hw-daemons/ssc-stage" ninja -C work/hw-daemons/libssc/build install
+
+          echo "==> Building iio-sensor-proxy (${IIO_SENSOR_PROXY_REV}) with SSC support..."
+          git init work/hw-daemons/iio-sensor-proxy
+          git -C work/hw-daemons/iio-sensor-proxy remote add origin https://gitlab.freedesktop.org/hadess/iio-sensor-proxy.git
+          git -C work/hw-daemons/iio-sensor-proxy fetch --depth=1 origin "${IIO_SENSOR_PROXY_REV}"
+          git -C work/hw-daemons/iio-sensor-proxy checkout FETCH_HEAD
+          meson setup work/hw-daemons/iio-sensor-proxy/build work/hw-daemons/iio-sensor-proxy \
+            --prefix=/usr --libdir=lib/aarch64-linux-gnu \
+            -Dssc-support=enabled -Dgeoclue-user=geoclue
+          ninja -C work/hw-daemons/iio-sensor-proxy/build
+          DESTDIR="${PWD}/work/hw-daemons/ssc-stage" ninja -C work/hw-daemons/iio-sensor-proxy/build install
+
+          chmod +x packaging/hw-daemons/pack-ssc-sensors-deb.sh
+          ./packaging/hw-daemons/pack-ssc-sensors-deb.sh \
+            "3.7+ssc-${IIO_SENSOR_PROXY_REV:0:7}" \
+            out/hw-daemons \
+            work/hw-daemons/ssc-stage
+
+          ls -lh out/hw-daemons
+
+      - name: Upload hw-daemons .deb artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: blueline-hw-daemons
+          path: out/hw-daemons/*.deb
+          retention-days: 14
+
   build-kernel:
     name: Build sdm845-mainline Kernel (${{ inputs.kernel_tag || 'sdm845-7.3.7-r0' }})
     if: ${{ !inputs.reuse_kernel_run_id }}
@@ -269,8 +356,8 @@ jobs:
 
   build-image:
     name: Build Debian ${{ inputs.debian_suite || 'trixie' }} (${{ inputs.profile || 'denial' }})
-    needs: [build-kernel, build-denial-apps, build-droidloom]
-    if: ${{ !cancelled() && (needs.build-kernel.result == 'success' || needs.build-kernel.result == 'skipped') && needs.build-denial-apps.result == 'success' && needs.build-droidloom.result == 'success' }}
+    needs: [build-kernel, build-denial-apps, build-droidloom, build-hw-daemons]
+    if: ${{ !cancelled() && (needs.build-kernel.result == 'success' || needs.build-kernel.result == 'skipped') && needs.build-denial-apps.result == 'success' && needs.build-droidloom.result == 'success' && needs.build-hw-daemons.result == 'success' }}
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
@@ -287,6 +374,12 @@ jobs:
         with:
           name: blueline-droidloom
           path: out/droidloom
+
+      - name: Download hw-daemons artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: blueline-hw-daemons
+          path: out/hw-daemons
 
       - name: Download kernel artifacts (from current run)
         if: ${{ !inputs.reuse_kernel_run_id }}
@@ -340,8 +433,8 @@ jobs:
 
   publish-ota:
     name: Publish OTA Release (boot.img + .deb + manifest.json)
-    needs: [build-kernel, build-denial-apps, build-droidloom, build-image]
-    if: ${{ !cancelled() && needs.build-image.result == 'success' && (needs.build-kernel.result == 'success' || needs.build-kernel.result == 'skipped') && needs.build-denial-apps.result == 'success' && needs.build-droidloom.result == 'success' }}
+    needs: [build-kernel, build-denial-apps, build-droidloom, build-hw-daemons, build-image]
+    if: ${{ !cancelled() && needs.build-image.result == 'success' && (needs.build-kernel.result == 'success' || needs.build-kernel.result == 'skipped') && needs.build-denial-apps.result == 'success' && needs.build-droidloom.result == 'success' && needs.build-hw-daemons.result == 'success' }}
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
@@ -360,6 +453,12 @@ jobs:
         with:
           name: blueline-droidloom
           path: out/droidloom
+
+      - name: Download hw-daemons artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: blueline-hw-daemons
+          path: out/hw-daemons
 
       - name: Download kernel artifacts (from current run)
         if: ${{ !inputs.reuse_kernel_run_id }}
@@ -463,6 +562,7 @@ jobs:
           cp -v "${KERNEL_DEB}" out/ota/
           cp -v "${APPS_DEB}" out/ota/
           cp -v out/droidloom/droidloom-*.deb out/ota/
+          cp -v out/hw-daemons/*.deb out/ota/
           shopt -s nullglob
           COSMIC_DEBS=(out/cosmic/cosmic-*.deb)
           if [ "${#COSMIC_DEBS[@]}" -gt 0 ]; then
@@ -470,7 +570,7 @@ jobs:
           fi
           shopt -u nullglob
 
-          EXTRA_DEBS=(out/ota/droidloom-*.deb)
+          EXTRA_DEBS=(out/ota/droidloom-*.deb out/ota/tz-qsee-fingerprintd_*.deb out/ota/iio-sensor-proxy_*.deb)
           shopt -s nullglob
           EXTRA_DEBS+=(out/ota/cosmic-*.deb)
           shopt -u nullglob
@@ -496,6 +596,14 @@ jobs:
 
           APT_DEPENDS_MAP = {
               "droidloom": ["nftables", "iptables", "adb", "zstd", "fonts-noto-color-emoji"],
+              "tz-qsee-fingerprintd": ["dbus", "libpam-fprintd"],
+              "iio-sensor-proxy": [
+                  "libgudev-1.0-0",
+                  "libqmi-glib5",
+                  "libqrtr-glib0",
+                  "libprotobuf-c1",
+                  "libpolkit-gobject-1-0",
+              ],
               "cosmic-files": ["gvfs", "gvfs-backends", "xdg-utils"],
               "cosmic-player": [
                   "gstreamer1.0-plugins-base",

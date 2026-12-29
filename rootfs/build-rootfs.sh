@@ -14,6 +14,7 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 KERNEL_OUT_DIR="${KERNEL_OUT_DIR:-${ROOT_DIR}/out/kernel}"
 APPS_OUT_DIR="${APPS_OUT_DIR:-${ROOT_DIR}/out/denial-apps}"
 DROIDLOOM_OUT_DIR="${DROIDLOOM_OUT_DIR:-${ROOT_DIR}/out/droidloom}"
+HW_DAEMONS_OUT_DIR="${HW_DAEMONS_OUT_DIR:-${ROOT_DIR}/out/hw-daemons}"
 WORK_DIR="${WORK_DIR:-${ROOT_DIR}/work/rootfs-${PROFILE}}"
 OUT_DIR="${OUT_DIR:-${ROOT_DIR}/out/images}"
 
@@ -359,6 +360,22 @@ fi
 apt-get clean
 rm -rf /var/lib/apt/lists/*
 EOF
+
+# Install hardware daemon .deb packages across all profiles (fingerprint + SSC sensors)
+HW_DEBS=()
+if [ -d "${HW_DAEMONS_OUT_DIR}" ]; then
+  for d in "${HW_DAEMONS_OUT_DIR}"/*.deb; do
+    if [ -f "${d}" ]; then
+      cp -v "${d}" "${ROOTFS_DIR}/tmp/"
+      HW_DEBS+=("/tmp/$(basename "${d}")")
+    fi
+  done
+fi
+if [ "${#HW_DEBS[@]}" -gt 0 ]; then
+  echo "==> Installing bundled hardware daemon .deb(s) (tz-qsee-fingerprintd, SSC iio-sensor-proxy)..."
+  chroot "${ROOTFS_DIR}" /bin/bash -c "DEBIAN_FRONTEND=noninteractive dpkg -i ${HW_DEBS[*]} || (apt-get update && apt-get install -f -y --no-install-recommends && apt-get clean && rm -rf /var/lib/apt/lists/*)"
+  rm -f "${ROOTFS_DIR}"/tmp/*.deb
+fi
 
 # Install prebuilt blueline-denial-apps and droidloom .deb packages (when present)
 if [ "${PROFILE}" = "denial" ]; then

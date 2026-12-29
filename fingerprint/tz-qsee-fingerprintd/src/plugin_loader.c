@@ -84,6 +84,10 @@ const struct tzfp_plugin *tzfp_load_plugin(const char *plugin_path_or_name, int 
 			snprintf(path, sizeof(path), "%s/libplugin_blueline_fpc.so", TZFP_PLUGIN_DIR);
 			handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
 			if (!handle) {
+				handle = dlopen("/usr/lib/aarch64-linux-gnu/tz-qsee-fingerprintd/plugins/libplugin_blueline_fpc.so",
+						RTLD_NOW | RTLD_LOCAL);
+			}
+			if (!handle) {
 				handle = dlopen("./plugins/blueline_fpc1270/libplugin_blueline_fpc.so",
 						RTLD_NOW | RTLD_LOCAL);
 			}
