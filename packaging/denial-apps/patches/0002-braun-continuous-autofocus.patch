@@ -332,10 +332,10 @@ index 2b642ae..0557921 100644
                  && let Some(next) = isp::meter(&stats, exposure, &camera)
              {
 +                let prev_ev = (exposure.lines as f64)
-+                    * (exposure.gain.max(1) as f64)
++                    * f64::from(exposure.gain.max(1.0))
 +                    * f64::from(exposure.digital.max(0.01));
 +                let next_ev = (next.lines as f64)
-+                    * (next.gain.max(1) as f64)
++                    * f64::from(next.gain.max(1.0))
 +                    * f64::from(next.digital.max(0.01));
 +                let ev_ratio = if prev_ev > 0.0 { next_ev / prev_ev } else { 1.0 };
                  exposure = next;
