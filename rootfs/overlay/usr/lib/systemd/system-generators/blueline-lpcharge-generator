@@ -6,7 +6,8 @@
 set -u
 
 normal_dir="${1:-}"
-[ -n "$normal_dir" ] || exit 0
+early_dir="${2:-$normal_dir}"
+[ -n "$early_dir" ] || exit 0
 [ -f /etc/blueline/no-offline-charger ] && exit 0
 [ -r /proc/cmdline ] || exit 0
 [ -x /usr/libexec/blueline-charger ] || exit 0
@@ -24,8 +25,10 @@ for tok in $(cat /proc/cmdline 2>/dev/null); do
 	esac
 done
 
+# Write to early_dir (/run/systemd/generator.early) so it takes precedence
+# over /etc/systemd/system/default.target (normal_dir is lower priority than /etc).
 if [ "$v_mode" = "charger" ] || [ "$v_lpcharge" = "1" ]; then
-	ln -sf /usr/lib/systemd/system/blueline-charger.target "$normal_dir/default.target"
+	ln -sf /usr/lib/systemd/system/blueline-charger.target "$early_dir/default.target"
 fi
 
 exit 0

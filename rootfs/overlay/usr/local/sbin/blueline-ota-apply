@@ -128,8 +128,9 @@ fi
 if [ "${#DEB_FILES[@]}" -gt 0 ]; then
   echo "==> Installing ${#DEB_FILES[@]} .deb package(s)..."
   if ! DEBIAN_FRONTEND=noninteractive dpkg -i "${DEB_FILES[@]}"; then
-    echo "==> Resolving dependencies with apt-get -f..."
+    echo "==> Resolving dependencies with apt-get -f and retrying dpkg..."
     DEBIAN_FRONTEND=noninteractive apt-get install -f -y --no-install-recommends
+    DEBIAN_FRONTEND=noninteractive dpkg -i "${DEB_FILES[@]}"
   fi
 fi
 

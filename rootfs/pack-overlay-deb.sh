@@ -14,6 +14,23 @@ PKG_DIR="${WORK_DIR}/blueline-overlay_${VERSION}_arm64"
 mkdir -p "${PKG_DIR}/DEBIAN" "${OUT_DIR}"
 
 cp -a "${SCRIPT_DIR}/overlay/." "${PKG_DIR}/"
+
+# Avoid dpkg file ownership conflicts with upstream/sibling packages:
+# - /etc/plymouth/plymouthd.conf is owned by plymouth
+# - /etc/default/zramswap is owned by zram-tools
+# - /usr/lib/dmail/modem-setup is owned by blueline-denial-apps
+mkdir -p "${PKG_DIR}/usr/share/blueline/defaults"
+if [ -f "${PKG_DIR}/etc/plymouth/plymouthd.conf" ]; then
+  mv "${PKG_DIR}/etc/plymouth/plymouthd.conf" "${PKG_DIR}/usr/share/blueline/defaults/plymouthd.conf"
+  rmdir "${PKG_DIR}/etc/plymouth" 2>/dev/null || true
+fi
+if [ -f "${PKG_DIR}/etc/default/zramswap" ]; then
+  mv "${PKG_DIR}/etc/default/zramswap" "${PKG_DIR}/usr/share/blueline/defaults/zramswap"
+  rmdir "${PKG_DIR}/etc/default" 2>/dev/null || true
+fi
+rm -f "${PKG_DIR}/usr/lib/dmail/modem-setup"
+rmdir "${PKG_DIR}/usr/lib/dmail" 2>/dev/null || true
+
 chmod 755 \
   "${PKG_DIR}/usr/local/sbin/blueline-color-init.sh" \
   "${PKG_DIR}/usr/local/sbin/blueline-ota-apply" \
@@ -46,6 +63,15 @@ EOF
 cat > "${PKG_DIR}/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -e
+if [ -f /usr/share/blueline/defaults/zramswap ]; then
+  install -Dm644 /usr/share/blueline/defaults/zramswap /etc/default/zramswap
+fi
+if command -v plymouth-set-default-theme >/dev/null 2>&1; then
+  plymouth-set-default-theme blueline 2>/dev/null || true
+fi
+if [ -f /usr/share/blueline/defaults/plymouthd.conf ]; then
+  install -Dm644 /usr/share/blueline/defaults/plymouthd.conf /etc/plymouth/plymouthd.conf
+fi
 if [ -d /run/systemd/system ]; then
   systemd-tmpfiles --create /usr/lib/tmpfiles.d/blueline-power.conf 2>/dev/null || \
     install -d -m 2775 -o root -g plugdev /var/lib/blueline || true
@@ -60,9 +86,6 @@ if [ -d /run/systemd/system ]; then
   if [ -x /usr/libexec/blueline-charger ]; then
     systemctl try-restart blueline-charge-guard.service || systemctl start blueline-charge-guard.service || true
   fi
-fi
-if command -v plymouth-set-default-theme >/dev/null 2>&1; then
-  plymouth-set-default-theme blueline 2>/dev/null || true
 fi
 /usr/local/sbin/blueline-color-init.sh || true
 EOF
