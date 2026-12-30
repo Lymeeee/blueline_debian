@@ -181,8 +181,8 @@ index fd44ef9..c53b007 100644
      let clip_blend = hdr_state[(y >> 1u) * cells_x + (x >> 1u)].y;
      if clip_blend > 0.0 {
 -        colour = colour + (vec3<f32>(TONE_RANGE) - colour) * clip_blend;
-+        let target = max(max(colour.x, max(colour.y, colour.z)), 1.75);
-+        colour = colour + (vec3<f32>(target) - colour) * clip_blend;
++        let clip_target = max(max(colour.x, max(colour.y, colour.z)), 1.75);
++        colour = colour + (vec3<f32>(clip_target) - colour) * clip_blend;
      }
  
      let r8 = tone_lookup(colour.x);
@@ -215,8 +215,8 @@ index 80d1b69..ff839d8 100644
              let grey = clamp((weakest / max(strongest, 1e-6) - NEUTRAL_FROM) / (NEUTRAL_TO - NEUTRAL_FROM), 0.0, 1.0);
              let white = clipping * grey * grey * (3.0 - 2.0 * grey);
 -            rgb = rgb + (vec3<f32>(TONE_RANGE) - rgb) * white;
-+            let target = max(strongest, CLIP_WHITE_TARGET);
-+            rgb = rgb + (vec3<f32>(target) - rgb) * white;
++            let clip_target = max(strongest, CLIP_WHITE_TARGET);
++            rgb = rgb + (vec3<f32>(clip_target) - rgb) * white;
          }
  
          let cr_out = dot(params.ccm0.xyz, rgb);
