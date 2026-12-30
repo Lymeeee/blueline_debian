@@ -1,11 +1,11 @@
 [Unit]
-Description=Bind imx355 front cameras after camss initializes MCLK2 on Pixel 3
+Description=Sequentially bind Pixel 3 camera actuators, OIS, and imx355 sensors before braun
 After=systemd-udev-settle.service multi-user.target
 Before=braun.service
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'for p in /sys/bus/i2c/devices/*; do [ -r "$p/of_node/compatible" ] || continue; grep -qz "sony,imx355" "$p/of_node/compatible" || continue; dev="$(basename "$p")"; [ ! -e "/sys/bus/i2c/drivers/imx355/$dev" ] && echo "$dev" > /sys/bus/i2c/drivers/imx355/bind 2>/dev/null || true; done'
+ExecStart=/bin/sh -c 'bind_compat() { compat="$1"; drv="$2"; for p in /sys/bus/i2c/devices/*; do [ -r "$p/of_node/compatible" ] || continue; grep -qz "$compat" "$p/of_node/compatible" || continue; dev="$(basename "$p")"; if [ ! -e "/sys/bus/i2c/drivers/$drv/$dev" ]; then echo "$dev" > "/sys/bus/i2c/drivers/$drv/bind" 2>/dev/null || true; sleep 0.15; fi; done; }; bind_compat "onnn,lc898219xi" lc898219xi; bind_compat "onnn,lc898123f40" lc898123f40; bind_compat "sony,imx355" imx355'
 RemainAfterExit=yes
 
 [Install]

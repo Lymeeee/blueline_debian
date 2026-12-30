@@ -1,0 +1,37 @@
+From 8fc4c5760a8ac5d208493b1bd6ce4032bdb532ec Mon Sep 17 00:00:00 2001
+From: test <test@test>
+Date: Wed, 30 Dec 2026 20:44:54 +0800
+Subject: [PATCH] media: i2c: imx363: clamp initial exposure range to default
+ 30fps VTS
+
+imx363_init_controls() initialized V4L2_CID_EXPOSURE max to IMX363_EXPOSURE_MAX (65515 lines, >1s) while VBLANK defaulted to 30fps (vts_def=3136). Because imx363_set_pad_format() only called __v4l2_ctrl_s_ctrl(vblank, default) without invoking imx363_adjust_exposure_range(), userspace saw a 65515-line exposure ceiling and dropped preview to single-digit FPS in dim rooms.
+
+Initialize V4L2_CID_EXPOSURE max to mode->vts_def - IMX363_EXPOSURE_OFFSET (3126 lines) and call imx363_adjust_exposure_range() unconditionally in imx363_set_pad_format().
+---
+ drivers/media/i2c/imx363.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/media/i2c/imx363.c b/drivers/media/i2c/imx363.c
+index ae04580..f41c62f 100644
+--- a/drivers/media/i2c/imx363.c
++++ b/drivers/media/i2c/imx363.c
+@@ -710,6 +710,7 @@ static int imx363_set_pad_format(struct v4l2_subdev *sd,
+ 				 IMX363_VTS_MAX - mode->height, 1,
+ 				 mode->vts_def - mode->height);
+ 	__v4l2_ctrl_s_ctrl(imx363->vblank, mode->vts_def - mode->height);
++	imx363_adjust_exposure_range(imx363, format);
+ 
+ 	h_blank = link_freq_configs[mode->link_freq_index].pixels_per_line -
+ 		  mode->width;
+@@ -1019,7 +1020,7 @@ static int imx363_init_controls(struct imx363 *imx363)
+ 	imx363->exposure = v4l2_ctrl_new_std(ctrl_hdlr, &imx363_ctrl_ops,
+ 					     V4L2_CID_EXPOSURE,
+ 					     IMX363_EXPOSURE_MIN,
+-					     IMX363_EXPOSURE_MAX,
++					     mode->vts_def - IMX363_EXPOSURE_OFFSET,
+ 					     IMX363_EXPOSURE_STEP,
+ 					     IMX363_EXPOSURE_DEFAULT);
+ 
+-- 
+2.98.0
+

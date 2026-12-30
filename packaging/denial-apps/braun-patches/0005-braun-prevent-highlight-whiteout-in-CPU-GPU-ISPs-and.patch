@@ -1,0 +1,225 @@
+From 4e61538d274008819636b6273b63b40c52ddc3dc Mon Sep 17 00:00:00 2001
+From: Lyme <lyme@blueline>
+Date: Wed, 30 Dec 2026 20:46:54 +0800
+Subject: [PATCH] braun: prevent highlight whiteout in CPU/GPU ISPs and clamp
+ max_lines to VTS
+
+---
+ services/camera/braun/src/camera.rs        | 12 ++++++++-
+ services/camera/braun/src/isp.rs           | 30 ++++++++++++++--------
+ services/camera/braun/src/photo.rs         |  7 ++---
+ services/camera/braun/src/photo_shaders.rs |  5 ++--
+ services/camera/braun/src/preview.wgsl     |  9 ++++---
+ 5 files changed, 44 insertions(+), 19 deletions(-)
+
+diff --git a/services/camera/braun/src/camera.rs b/services/camera/braun/src/camera.rs
+index fffa492..d08a1b7 100644
+--- a/services/camera/braun/src/camera.rs
++++ b/services/camera/braun/src/camera.rs
+@@ -581,7 +581,17 @@ fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String>
+         clip: sensor_profile.white.unwrap_or(WHITE),
+         line_us: (format.width as f32 + hblank as f32) / pixel_rate as f32 * 1e6,
+         min_lines: exposure.min.max(1) as u32,
+-        max_lines: exposure.max.max(1) as u32,
++        max_lines: {
++            let min_l = exposure.min.max(1) as u32;
++            let mut max_l = exposure.max.max(1) as u32;
++            if let Ok(vb) = v4l2::value(&sensor, cid::VBLANK) {
++                let vts = format.height.saturating_add(vb.max(0) as u32);
++                if max_l > vts {
++                    max_l = vts.saturating_sub(10).max(min_l);
++                }
++            }
++            max_l
++        },
+         line_step: exposure.step.max(1) as u32,
+         gain,
+         gain_codes,
+diff --git a/services/camera/braun/src/isp.rs b/services/camera/braun/src/isp.rs
+index de423e3..caab905 100644
+--- a/services/camera/braun/src/isp.rs
++++ b/services/camera/braun/src/isp.rs
+@@ -14,11 +14,11 @@ use crate::camera::{
+ /// Linear luminance auto exposure aims the mean at.
+ const TARGET_MEAN: f32 = 0.18;
+ /// At most this share of the frame may sit over `HIGHLIGHT`.
+-const HIGHLIGHT_SHARE: f32 = 0.04;
++const HIGHLIGHT_SHARE: f32 = 0.015;
+ /// Top 0.5% highlight percentile used to detect small bright screens or lamps
+ /// that need a short HDR bracket even when the 96th percentile is dark.
+ const PEAK_HIGHLIGHT_SHARE: f32 = 0.005;
+-const HIGHLIGHT: f32 = 0.9;
++const HIGHLIGHT: f32 = 0.82;
+ /// Exposure changes by the square root of what the meter asks, at most
+ /// this factor a step, and not at all within the dead band.
+ const AE_STEP: f32 = 1.6;
+@@ -43,8 +43,11 @@ const TINT_MIN: f32 = 0.84;
+ const TINT_MAX: f32 = 1.18;
+ /// White balance follows its estimate this much each frame, in log space.
+ const AWB_SPEED: f32 = 0.25;
+-/// Raw codes below clipping over which a cell goes to white.
+-pub const CLIP_RAMP: f32 = 120.0;
++/// Raw codes below clipping over which a cell rolls off toward neutral highlight.
++pub const CLIP_RAMP: f32 = 32.0;
++/// Soft highlight ceiling for clipped neutral pixels (maps to ~242 sRGB instead
++/// of blasting highlights straight to flat 255 pure white).
++const CLIP_WHITE_TARGET: f32 = 1.65;
+ /// A clipping cell is a light source, and goes to white, as its colour
+ /// nears grey: its weakest channel over its strongest, from the first to
+ /// the second. A saturated colour that clips (a lit blue wall) keeps it.
+@@ -979,7 +982,7 @@ pub fn preview(
+                                 let raw = sum.map(|v| ((v + n / 2) / n) as u16);
+                                 let peakest = peak[0].max(peak[1]).max(peak[2]).max(peak[3]);
+                                 let brightest = raw[0].max(raw[1]).max(raw[2]).max(raw[3]);
+-                                let (ae_rgb, mut rgb) = if let Some(shader) = &shader {
++                                let (ae_rgb, mut rgb, hist_idx) = if let Some(shader) = &shader {
+                                     let [sr, sg, sb] = shader.at(cell_x);
+                                     let r = (raw[0] as f32 - black).max(0.0) * scale * sr;
+                                     let g = (((raw[1] + raw[2]) as f32) * 0.5 - black).max(0.0)
+@@ -1007,7 +1010,12 @@ pub fn preview(
+                                     } else {
+                                         ae
+                                     };
+-                                    (ae, disp)
++                                    let hpeak = r
++                                        .max(g)
++                                        .max(b)
++                                        .max((brightest as f32 - black).max(0.0) * scale);
++                                    let hidx = (hpeak.clamp(0.0, 1.0) * 255.0) as usize;
++                                    (ae, disp, hidx)
+                                 } else {
+                                     let g_sum = raw[1] + raw[2];
+                                     if peakest < clip_u16 {
+@@ -1031,6 +1039,7 @@ pub fn preview(
+                                             dlut_g[g_sum as usize],
+                                             dlut_b[raw[3] as usize],
+                                         ],
++                                        hist_bin[brightest as usize] as usize,
+                                     )
+                                 };
+                                 let ae_luma =
+@@ -1071,7 +1080,7 @@ pub fn preview(
+                                     rgb = clipped_light(rgb, clipped, clipping);
+                                 }
+                                 let [r, g, b] = rgb;
+-                                histogram[hist_bin[brightest as usize] as usize] += 1;
++                                histogram[hist_idx] += 1;
+                                 let [red, green, blue] = tone.display([
+                                     m[0] * r + m[1] * g + m[2] * b,
+                                     m[3] * r + m[4] * g + m[5] * b,
+@@ -1279,7 +1288,8 @@ fn clipped_light(mut rgb: [f32; 3], clipped: [bool; 3], clipping: f32) -> [f32;
+     let grey = ((weakest / strongest.max(1e-6) - NEUTRAL_FROM) / (NEUTRAL_TO - NEUTRAL_FROM))
+         .clamp(0.0, 1.0);
+     let white = clipping * grey * grey * (3.0 - 2.0 * grey);
+-    rgb.map(|value| value + (TONE_RANGE - value) * white)
++    let target = strongest.max(CLIP_WHITE_TARGET);
++    rgb.map(|value| value + (target - value) * white)
+ }
+ 
+ /// One bounded step towards the metered target, or none inside the dead band.
+@@ -1970,10 +1980,10 @@ mod tests {
+ 
+     #[test]
+     fn clipped_grey_goes_white_and_clipped_colour_stays() {
+-        // A light source whose green clipped first: no pink, white.
++        // A light source whose green clipped first: no pink, soft neutral highlight.
+         let light = clipped_light([0.9, 1.0, 0.95], [false, true, false], 1.0);
+         assert!(
+-            light.iter().all(|&value| (value - TONE_RANGE).abs() < 1e-3),
++            light.iter().all(|&value| (value - super::CLIP_WHITE_TARGET).abs() < 1e-3),
+             "{light:?}"
+         );
+         // A lit blue wall whose blue clipped stays as it was.
+diff --git a/services/camera/braun/src/photo.rs b/services/camera/braun/src/photo.rs
+index ab13f51..1fd5a08 100644
+--- a/services/camera/braun/src/photo.rs
++++ b/services/camera/braun/src/photo.rs
+@@ -28,7 +28,7 @@ use std::sync::Arc;
+ 
+ use crate::camera::{Camera, place, turned};
+ use crate::gpu::Gpu;
+-use crate::isp::{self, Rendering, Shader, TONE_RANGE, Tone};
++use crate::isp::{self, Rendering, Shader, Tone};
+ 
+ /// Maximum global alignment search radius in 2x2 Bayer cells.
+ pub(crate) const MAX_SHIFT: i32 = 64;
+@@ -2568,7 +2568,7 @@ pub(crate) fn develop_to_rgb_cpu_prepass(
+                     hdr_num.data[r1 + x0] = ceil_rad;
+                     hdr_num.data[r1 + x1] = ceil_rad;
+                 }
+-                let t_cb = ((0.50 - conf) / 0.50).clamp(0.0, 1.0);
++                let t_cb = ((0.15 - conf) / 0.15).clamp(0.0, 1.0);
+                 short_clip[c_row + cx] = t_cb * t_cb * (3.0 - 2.0 * t_cb);
+             }
+         }
+@@ -2642,8 +2642,9 @@ pub(crate) fn develop_to_rgb_cpu_prepass(
+             ];
+             let clip_blend = shortest_clipped[cy_row + x / 2];
+             if clip_blend > 0.0 {
++                let target = colour[0].max(colour[1]).max(colour[2]).max(1.75);
+                 for ch in &mut colour {
+-                    *ch += (TONE_RANGE - *ch) * clip_blend;
++                    *ch += (target - *ch) * clip_blend;
+                 }
+             }
+             let (ox, oy) = place(x, y, width, height, camera.rotation, options.mirror);
+diff --git a/services/camera/braun/src/photo_shaders.rs b/services/camera/braun/src/photo_shaders.rs
+index fd44ef9..c53b007 100644
+--- a/services/camera/braun/src/photo_shaders.rs
++++ b/services/camera/braun/src/photo_shaders.rs
+@@ -1010,7 +1010,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+         bayer[r1 + x0] = ceil_rad;
+         bayer[r1 + x1] = ceil_rad;
+     }
+-    let t_cb = clamp((0.50 - conf) / 0.50, 0.0, 1.0);
++    let t_cb = clamp((0.15 - conf) / 0.15, 0.0, 1.0);
+     hst.y = t_cb * t_cb * (3.0 - 2.0 * t_cb);
+     hdr_state[cidx] = hst;
+ }
+@@ -1676,7 +1676,8 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+     let cells_x = width >> 1u;
+     let clip_blend = hdr_state[(y >> 1u) * cells_x + (x >> 1u)].y;
+     if clip_blend > 0.0 {
+-        colour = colour + (vec3<f32>(TONE_RANGE) - colour) * clip_blend;
++        let target = max(max(colour.x, max(colour.y, colour.z)), 1.75);
++        colour = colour + (vec3<f32>(target) - colour) * clip_blend;
+     }
+ 
+     let r8 = tone_lookup(colour.x);
+diff --git a/services/camera/braun/src/preview.wgsl b/services/camera/braun/src/preview.wgsl
+index 80d1b69..ff839d8 100644
+--- a/services/camera/braun/src/preview.wgsl
++++ b/services/camera/braun/src/preview.wgsl
+@@ -52,7 +52,8 @@ const ZONES_X: u32 = 16u;
+ const ZONES_Y: u32 = 12u;
+ const SHADING_COLS: u32 = 17u;
+ const SHADING_ROWS: u32 = 13u;
+-const CLIP_RAMP: f32 = 120.0;
++const CLIP_RAMP: f32 = 32.0;
++const CLIP_WHITE_TARGET: f32 = 1.65;
+ const NEUTRAL_FROM: f32 = 0.2;
+ const NEUTRAL_TO: f32 = 0.4;
+ const TONE_RANGE: f32 = 4.0;
+@@ -293,7 +294,8 @@ fn main(
+                 let bin = u32(clamp(luma, 0.0, 1.0) * 255.0 + 0.5);
+                 atomicAdd(&stats[1025u + bin], 1u);
+             }
+-            let hbin = min(u32(max(brightest - black, 0.0) * scale * 255.0), 255u);
++            let hpeak = max(max(brightest - black, 0.0) * scale, max(r, max(g, b)));
++            let hbin = min(u32(clamp(hpeak, 0.0, 1.0) * 255.0), 255u);
+             atomicAdd(&stats[hbin], 1u);
+             if peakest < clip {
+                 let zx = x * ZONES_X / width;
+@@ -327,7 +329,8 @@ fn main(
+             let weakest = min(min(rgb.x, rgb.y), rgb.z);
+             let grey = clamp((weakest / max(strongest, 1e-6) - NEUTRAL_FROM) / (NEUTRAL_TO - NEUTRAL_FROM), 0.0, 1.0);
+             let white = clipping * grey * grey * (3.0 - 2.0 * grey);
+-            rgb = rgb + (vec3<f32>(TONE_RANGE) - rgb) * white;
++            let target = max(strongest, CLIP_WHITE_TARGET);
++            rgb = rgb + (vec3<f32>(target) - rgb) * white;
+         }
+ 
+         let cr_out = dot(params.ccm0.xyz, rgb);
+-- 
+2.98.0
+

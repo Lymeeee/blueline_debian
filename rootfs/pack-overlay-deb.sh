@@ -75,10 +75,14 @@ fi
 # Clean up broken --retain-splash override if upgraded from a5d4143
 rm -f /etc/systemd/system/plymouth-quit.service.d/retain-splash.conf
 rmdir /etc/systemd/system/plymouth-quit.service.d 2>/dev/null || true
+# Clean up temporary braun --cpu override (Adreno 630 headless Vulkan compute runs ~28 fps)
+rm -f /etc/systemd/system/braun.service.d/blueline.conf
+rmdir /etc/systemd/system/braun.service.d 2>/dev/null || true
 if [ -d /run/systemd/system ]; then
   systemd-tmpfiles --create /usr/lib/tmpfiles.d/blueline-power.conf 2>/dev/null || \
     install -d -m 2775 -o root -g plugdev /var/lib/blueline || true
   systemctl daemon-reload || true
+  systemctl try-restart braun.service || true
   systemctl enable blueline-usb-gadget.service || true
   systemctl enable blueline-camera-fix.service || true
   systemctl enable blueline-wifi-fix.service || true
