@@ -50,6 +50,7 @@ env:
   DENIAL_APPS_REV: '4a9576d516845b69e3a1618e9f42bd7b1f3e3ae0'
   DENIAL_GPUI_REV: '47e020d4be8b5e015a4564ac9ad4afd7c0ad6929'
   PHONEWAVE_REV: '7dd3d55e6484d76d381440a93c9bdc370cdacb9b'
+  BRAUN_PHONEWAVE_REV: '6027409075b9e3e7a3985f293f28a67e9d91828e'
   DROIDLOOM_VER: '0.1.0-67'
   DROIDLOOM_BASE_VER: '0.1.0-49'
   LIBSSC_REV: 'cbc717593c6f7b8c3c1c8cf7530803e750ed3e65'
@@ -68,7 +69,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: out/denial-apps
-          key: blueline-denial-apps-${{ env.DENIAL_APPS_REV }}-${{ env.DENIAL_GPUI_REV }}-${{ env.PHONEWAVE_REV }}-${{ hashFiles('apps/**', 'packaging/denial-apps/**') }}
+          key: blueline-denial-apps-${{ env.DENIAL_APPS_REV }}-${{ env.DENIAL_GPUI_REV }}-${{ env.PHONEWAVE_REV }}-${{ env.BRAUN_PHONEWAVE_REV }}-${{ hashFiles('apps/**', 'packaging/denial-apps/**') }}
 
       - name: Cache Cargo registry & git
         if: ${{ steps.apps-out-cache.outputs.cache-hit != 'true' }}
@@ -119,6 +120,17 @@ jobs:
             git -C work/denial-src/phonewave apply "${PWD}/${p}"
           done
 
+          git init work/denial-src/phonewave-braun
+          git -C work/denial-src/phonewave-braun remote add origin https://github.com/denialwm/phonewave.git
+          git -C work/denial-src/phonewave-braun fetch --depth=1 origin "${BRAUN_PHONEWAVE_REV}"
+          git -C work/denial-src/phonewave-braun checkout FETCH_HEAD
+
+          for p in packaging/denial-apps/braun-patches/*.patch; do
+            [ -f "${p}" ] || continue
+            echo "==> Applying ${p}..."
+            git -C work/denial-src/phonewave-braun apply "${PWD}/${p}"
+          done
+
       - name: Build blueline-apps, Denial phone apps, and Phonewave services
         if: ${{ steps.apps-out-cache.outputs.cache-hit != 'true' }}
         run: |
@@ -133,12 +145,14 @@ jobs:
             -p calls -p camera -p messages -p sensors
 
           cargo test --locked --manifest-path work/denial-src/phonewave/services/sensors/steinerd/Cargo.toml
-          cargo test --locked --manifest-path work/denial-src/phonewave/services/camera/braun/Cargo.toml
+          cargo test --locked --manifest-path work/denial-src/phonewave-braun/services/camera/braun/Cargo.toml
 
-          for svc in services/modem/dmail services/camera/braun services/sensors/steinerd services/audio/callaudio; do
+          for svc in services/modem/dmail services/sensors/steinerd services/audio/callaudio; do
             echo "==> Building Phonewave ${svc}..."
             make -C "work/denial-src/phonewave/${svc}" PREFIX=/usr
           done
+          echo "==> Building Phonewave services/camera/braun (${BRAUN_PHONEWAVE_REV})..."
+          make -C "work/denial-src/phonewave-braun/services/camera/braun" PREFIX=/usr
 
           chmod +x packaging/denial-apps/pack-denial-apps-deb.sh
           ./packaging/denial-apps/pack-denial-apps-deb.sh \

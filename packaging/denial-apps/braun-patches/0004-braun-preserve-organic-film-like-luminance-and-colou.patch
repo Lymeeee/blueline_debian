@@ -1,0 +1,80 @@
+From 891713919bf772807ef8d0aeb172c5372b3b068b Mon Sep 17 00:00:00 2001
+From: Lyme <lyme@blueline>
+Date: Wed, 30 Dec 2026 15:35:03 +0800
+Subject: [PATCH 4/4] braun: preserve organic film-like luminance and colour
+ grain in NoiseProfile
+
+---
+ services/camera/braun/src/photo.rs | 46 +++++++++++-------------------
+ 1 file changed, 16 insertions(+), 30 deletions(-)
+
+diff --git a/services/camera/braun/src/photo.rs b/services/camera/braun/src/photo.rs
+index 75f2bc1..ab13f51 100644
+--- a/services/camera/braun/src/photo.rs
++++ b/services/camera/braun/src/photo.rs
+@@ -140,46 +140,32 @@ impl NoiseProfile {
+             base_iso
+         };
+         let sqrt_iso = eff_iso.sqrt();
+-        // Chroma noise is perceptually much more offensive than luma grain;
+-        // scale smoothly from gentle cleanup at base ISO to strong blotch
+-        // suppression in dark high-ISO scenes.
++        // Film-grain profile for Pixel 3 (blueline): keep fine luminance grain
++        // and subtle organic colour grain intact at normal ISO, avoiding plastic
++        // watercolor smoothing while still taming extreme high-ISO blotches.
+         let sigma_chroma = (0.045 + 0.042 * sqrt_iso).clamp(0.04, 0.34);
+         let sigma_luma_guide = (0.065 + 0.032 * sqrt_iso).clamp(0.06, 0.28);
+-        let sigma_luma = (0.025 + 0.028 * sqrt_iso).clamp(0.02, 0.22);
+-        let chroma_blend = ((eff_iso - 0.15) / (eff_iso + 0.85)).clamp(0.0, 0.96);
+-        let luma_blend = ((eff_iso - 0.80) / (eff_iso + 4.5)).clamp(0.0, 0.68);
+-        let luma_blend_pass2 = if eff_iso > 5.0 {
+-            ((eff_iso - 5.0) / (eff_iso + 14.0)).clamp(0.0, 0.42)
++        let sigma_luma = (0.020 + 0.020 * sqrt_iso).clamp(0.02, 0.14);
++        let chroma_blend = ((eff_iso - 0.60) / (eff_iso + 3.2)).clamp(0.0, 0.72);
++        let luma_blend = ((eff_iso - 1.50) / (eff_iso + 12.0)).clamp(0.0, 0.25);
++        let luma_blend_pass2 = 0.0;
++        let luma_blend_pass3 = 0.0;
++        let shadow_chroma_floor = if eff_iso > 5.0 {
++            (0.02 + 0.028 * (eff_iso - 5.0).sqrt()).clamp(0.0, 0.18)
+         } else {
+             0.0
+         };
+-        let luma_blend_pass3 = if eff_iso > 12.0 {
+-            (luma_blend_pass2 * 0.55).clamp(0.0, 0.26)
+-        } else {
+-            0.0
+-        };
+-        let shadow_chroma_floor = if eff_iso > 1.5 {
+-            (0.03 + 0.042 * (eff_iso - 1.5).sqrt()).clamp(0.0, 0.28)
+-        } else {
+-            0.0
+-        };
+-        let shadow_chroma_min_keep = if eff_iso > 5.0 {
+-            (0.20 - 0.14 * ((eff_iso - 5.0) / 15.0).clamp(0.0, 1.0)).clamp(0.06, 0.20)
+-        } else {
+-            0.20
+-        };
+-        let coarse_chroma_passes = eff_iso > 4.0;
++        let shadow_chroma_min_keep = 0.45;
++        let coarse_chroma_passes = eff_iso > 8.0;
+         let (sharpen_amount, sharpen_coring) = if brighten && effective_frames >= 4.0 {
+-            // Multi-frame denoise leaves flat shadows clean while coring
+-            // keeps residual noise untouched, so real edges can stay crisp.
+             (
+-                (0.42 / (1.0 + 0.16 * eff_iso)).clamp(0.16, 0.42),
+-                (0.014 + 0.005 * sqrt_iso).clamp(0.014, 0.045),
++                (0.24 / (1.0 + 0.18 * eff_iso)).clamp(0.08, 0.24),
++                (0.018 + 0.005 * sqrt_iso).clamp(0.018, 0.050),
+             )
+         } else {
+             (
+-                (0.42 / (1.0 + 0.42 * eff_iso)).clamp(0.06, 0.42),
+-                (0.012 + 0.005 * sqrt_iso).clamp(0.012, 0.045),
++                (0.24 / (1.0 + 0.42 * eff_iso)).clamp(0.04, 0.24),
++                (0.016 + 0.005 * sqrt_iso).clamp(0.016, 0.050),
+             )
+         };
+         Self {
+-- 
+2.98.0
+

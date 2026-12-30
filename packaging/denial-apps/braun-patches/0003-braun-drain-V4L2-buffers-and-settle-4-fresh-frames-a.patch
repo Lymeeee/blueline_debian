@@ -1,0 +1,39 @@
+From 7604d1c0da1197cc7ac56627b252f99a9adc12cd Mon Sep 17 00:00:00 2001
+From: Lyme <lyme@blueline>
+Date: Wed, 30 Dec 2026 15:34:45 +0800
+Subject: [PATCH 3/4] braun: drain V4L2 buffers and settle 4 fresh frames
+ across HDR brackets
+
+---
+ services/camera/braun/src/session.rs | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/services/camera/braun/src/session.rs b/services/camera/braun/src/session.rs
+index 28c8ecc..820fa30 100644
+--- a/services/camera/braun/src/session.rs
++++ b/services/camera/braun/src/session.rs
+@@ -25,8 +25,9 @@ use crate::proto::{
+     Shared, Telemetry, WbMode,
+ };
+ 
+-/// Frames the sensor takes to apply new exposure controls, plus one.
+-const SETTLE: usize = 3;
++/// Fresh frames the sensor takes to apply new exposure and analogue gain
++/// controls cleanly after draining already-completed V4L2 buffers.
++const SETTLE: usize = 4;
+ /// Auto exposure looks again after this many frames, once the last change
+ /// has landed.
+ const AE_EVERY: usize = 3;
+@@ -1858,6 +1859,9 @@ fn burst(
+         if group_exposure.lines != applied.0 || (group_exposure.gain - applied.1).abs() > 0.01 {
+             device.expose(group_exposure.lines, group_exposure.gain)?;
+             applied = (group_exposure.lines, group_exposure.gain);
++            // Flush any already-completed V4L2 buffers from the prior bracket
++            // before counting sensor settle frames (qcom-camss + IMX363 N+2).
++            device.latest_frame()?;
+             for _ in 0..SETTLE {
+                 device.frame()?;
+             }
+-- 
+2.98.0
+

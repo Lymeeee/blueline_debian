@@ -14,6 +14,10 @@ BLUELINE_CHARGER_BIN="${5:-}"
 
 DENIAL_APPS_DIR="${DENIAL_SRC_DIR}/denial-apps"
 PHONEWAVE_DIR="${DENIAL_SRC_DIR}/phonewave"
+BRAUN_PHONEWAVE_DIR="${DENIAL_SRC_DIR}/phonewave-braun"
+if [ ! -d "${BRAUN_PHONEWAVE_DIR}/services/camera/braun" ]; then
+  BRAUN_PHONEWAVE_DIR="${PHONEWAVE_DIR}"
+fi
 REL_DIR="${DENIAL_APPS_DIR}/target/release"
 
 mkdir -p "${OUT_DIR}"
@@ -73,10 +77,12 @@ if [ -f "${MSG_UNIT}" ]; then
 fi
 
 # 5. Phonewave backend daemons (dmail, braun, steinerd, callaudio)
-for svc in services/modem/dmail services/camera/braun services/sensors/steinerd services/audio/callaudio; do
+for svc in services/modem/dmail services/sensors/steinerd services/audio/callaudio; do
   echo "==> Installing Phonewave ${svc}..."
   make -C "${PHONEWAVE_DIR}/${svc}" DESTDIR="${PKG_DIR}" PREFIX=/usr install
 done
+echo "==> Installing Phonewave services/camera/braun..."
+make -C "${BRAUN_PHONEWAVE_DIR}/services/camera/braun" DESTDIR="${PKG_DIR}" PREFIX=/usr install
 
 # Override upstream modem-setup (checks only remoteproc name == "modem") with
 # blueline's version that also accepts 4080000.remoteproc (qcom,sdm845-mss-pil).

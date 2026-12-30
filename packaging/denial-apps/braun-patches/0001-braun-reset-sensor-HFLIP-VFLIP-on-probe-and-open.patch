@@ -1,8 +1,19 @@
+From a590f1dfd9847db81a348ffbe134975131a08b69 Mon Sep 17 00:00:00 2001
+From: Lyme <lyme@blueline>
+Date: Wed, 30 Dec 2026 15:34:18 +0800
+Subject: [PATCH 1/4] braun: reset sensor HFLIP/VFLIP on probe and open
+
+---
+ services/camera/braun/src/camera.rs | 8 ++++++++
+ services/camera/braun/src/device.rs | 2 ++
+ services/camera/braun/src/v4l2.rs   | 2 ++
+ 3 files changed, 12 insertions(+)
+
 diff --git a/services/camera/braun/src/camera.rs b/services/camera/braun/src/camera.rs
-index 0000000..1111111 100644
+index a88478e..fffa492 100644
 --- a/services/camera/braun/src/camera.rs
 +++ b/services/camera/braun/src/camera.rs
-@@ -383,7 +383,15 @@ fn error(what: &'static str) -> impl Fn(std::io::Error) -> String {
+@@ -390,6 +390,14 @@ fn error(what: &'static str) -> impl Fn(std::io::Error) -> String {
  fn probe(graph: &Graph, media: &Path, entity: &Entity) -> Result<Camera, String> {
      let node = entity.node.as_deref().ok_or("no device node")?;
      let sensor = v4l2::open(node).map_err(error("opening"))?;
@@ -12,17 +23,16 @@ index 0000000..1111111 100644
 +    // not change Bayer order when wireplumber/libcamera runs later.
 +    let _ = v4l2::set(&sensor, cid::HFLIP, 0);
 +    let _ = v4l2::set(&sensor, cid::VFLIP, 0);
-     let format = v4l2::subdev_format(&sensor, 0).map_err(error("format"))?;
-+    let _ = v4l2::set_subdev_format(&sensor, 0, format.width, format.height, format.code);
 +    let format = v4l2::subdev_format(&sensor, 0).map_err(error("format"))?;
++    let _ = v4l2::set_subdev_format(&sensor, 0, format.width, format.height, format.code);
+     let format = v4l2::subdev_format(&sensor, 0).map_err(error("format"))?;
      let bayer = Bayer::from_code(format.code)
          .ok_or_else(|| format!("format 0x{:04x} is not 10-bit Bayer", format.code))?;
-     let exposure = v4l2::range(&sensor, cid::EXPOSURE).map_err(error("exposure"))?;
 diff --git a/services/camera/braun/src/device.rs b/services/camera/braun/src/device.rs
-index 0000000..1111111 100644
+index 84a7f17..4d78ec9 100644
 --- a/services/camera/braun/src/device.rs
 +++ b/services/camera/braun/src/device.rs
-@@ -79,6 +79,8 @@ impl Device {
+@@ -94,6 +94,8 @@ impl Device {
              )
          };
          let sensor = graph.node(&camera.entity)?;
@@ -32,7 +42,7 @@ index 0000000..1111111 100644
              Pipeline::QcomCamss => {
                  for index in 0..CSIPHYS {
 diff --git a/services/camera/braun/src/v4l2.rs b/services/camera/braun/src/v4l2.rs
-index 0000000..1111111 100644
+index 0443ba7..3f3a0d3 100644
 --- a/services/camera/braun/src/v4l2.rs
 +++ b/services/camera/braun/src/v4l2.rs
 @@ -110,6 +110,8 @@ pub fn set_subdev_format(
@@ -42,5 +52,8 @@ index 0000000..1111111 100644
 +    pub const HFLIP: u32 = 0x0098_0914;
 +    pub const VFLIP: u32 = 0x0098_0915;
      pub const FOCUS_ABSOLUTE: u32 = 0x009a_090a;
+     pub const IMAGE_STABILIZATION: u32 = 0x009a_0916;
      pub const CAMERA_ORIENTATION: u32 = 0x009a_0922;
-     pub const CAMERA_SENSOR_ROTATION: u32 = 0x009a_0923;
+-- 
+2.98.0
+

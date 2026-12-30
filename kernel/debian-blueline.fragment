@@ -61,7 +61,9 @@ CONFIG_HW_RANDOM_QCOM=y
 # Enable LED transient trigger required by cs40l20 haptics default_trigger="transient"
 CONFIG_LEDS_TRIGGER_TRANSIENT=y
 
-# Pixel 3 rear camera (IMX363) closed-loop VCM autofocus actuator (LC898219XI)
+# Pixel 3 rear camera (IMX363) closed-loop VCM autofocus actuator (LC898219XI),
+# Flash-based OIS controller (LC898123F40 @ cci_i2c0 0x3e),
 # and front 1x camera (IMX355 @ 0x10) VCM autofocus actuator (AK7375 @ cci_i2c1 0x0c)
 CONFIG_VIDEO_LC898219XI=m
+CONFIG_VIDEO_LC898123F40=m
 CONFIG_VIDEO_AK7375=m

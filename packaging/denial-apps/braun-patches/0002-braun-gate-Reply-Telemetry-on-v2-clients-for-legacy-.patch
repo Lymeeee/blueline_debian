@@ -1,0 +1,104 @@
+From b52589aa8eecafcf401c877122be2fc9c8c317ff Mon Sep 17 00:00:00 2001
+From: Lyme <lyme@blueline>
+Date: Wed, 30 Dec 2026 15:34:30 +0800
+Subject: [PATCH 2/4] braun: gate Reply::Telemetry on v2 clients for legacy
+ camera app compat
+
+---
+ services/camera/braun/src/session.rs | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/services/camera/braun/src/session.rs b/services/camera/braun/src/session.rs
+index e42ecaa..28c8ecc 100644
+--- a/services/camera/braun/src/session.rs
++++ b/services/camera/braun/src/session.rs
+@@ -153,6 +153,7 @@ pub fn start(socket: OwnedFd) -> std::io::Result<()> {
+         focus_mode: FocusMode::Auto,
+         capture_config: CaptureConfig::default(),
+         orientation: OrientationMode::Device,
++        client_v2: false,
+     };
+     std::thread::Builder::new()
+         .name(format!("session {}", session.id))
+@@ -897,6 +898,9 @@ struct Session {
+     focus_mode: FocusMode,
+     capture_config: CaptureConfig,
+     orientation: OrientationMode,
++    /// True once the client sends a v2 control request (tag >= 7), enabling
++    /// live `Reply::Telemetry` without breaking legacy v1 camera clients.
++    client_v2: bool,
+ }
+ 
+ /// Sends `reply` on `socket`; a client that left hears nothing.
+@@ -1179,16 +1183,19 @@ impl Session {
+                         shots.push((shot, size, fds));
+                     }
+                     Request::SetEv(ev) => {
++                        self.client_v2 = true;
+                         self.ev = sanitize_ev(ev);
+                         since_exposure = AE_EVERY;
+                         telemetry_dirty = true;
+                     }
+                     Request::Meter(point) => {
++                        self.client_v2 = true;
+                         self.meter_point = sanitize_point(point);
+                         since_exposure = AE_EVERY;
+                         telemetry_dirty = true;
+                     }
+                     Request::SetLocks { ae, af, awb } => {
++                        self.client_v2 = true;
+                         self.ae_lock = ae;
+                         self.af_lock = af;
+                         self.awb_lock = awb;
+@@ -1203,6 +1210,7 @@ impl Session {
+                         telemetry_dirty = true;
+                     }
+                     Request::SetManualExposure { exposure_us, gain } => {
++                        self.client_v2 = true;
+                         self.manual_exposure_us = exposure_us.filter(|&us| us > 0);
+                         self.manual_gain = gain.filter(|g| g.is_finite() && *g > 0.0);
+                         if self.manual_exposure_us.is_some() || self.manual_gain.is_some() {
+@@ -1228,6 +1236,7 @@ impl Session {
+                         telemetry_dirty = true;
+                     }
+                     Request::SetWhiteBalance(mode) => {
++                        self.client_v2 = true;
+                         self.wb_mode = mode;
+                         if let Some(ct) = mode.kelvin() {
+                             isp::balance_manual(
+@@ -1240,6 +1249,7 @@ impl Session {
+                         telemetry_dirty = true;
+                     }
+                     Request::SetFocusMode(mode) => {
++                        self.client_v2 = true;
+                         self.focus_mode = mode;
+                         if let Some(lens) = &camera.lens {
+                             match mode {
+@@ -1273,6 +1283,7 @@ impl Session {
+                         telemetry_dirty = true;
+                     }
+                     Request::SetCapture(config) => {
++                        self.client_v2 = true;
+                         let prev_flash = self.capture_config.flash;
+                         self.capture_config = config;
+                         if let Some(led) = &mut flash_led {
+@@ -1287,6 +1298,7 @@ impl Session {
+                         telemetry_dirty = true;
+                     }
+                     Request::SetOrientation(mode) => {
++                        self.client_v2 = true;
+                         self.orientation = mode;
+                     }
+                 }
+@@ -1513,7 +1525,7 @@ impl Session {
+                 }
+             }
+             telemetry_frames += 1;
+-            if telemetry_dirty || telemetry_frames >= TELEMETRY_EVERY {
++            if self.client_v2 && (telemetry_dirty || telemetry_frames >= TELEMETRY_EVERY) {
+                 let telemetry = Reply::Telemetry(Telemetry {
+                     exposure_us: (exposure.lines as f32 * camera.line_us).round().max(1.0) as u32,
+                     gain: exposure.gain,
+-- 
+2.98.0
+
