@@ -1,0 +1,185 @@
+From 00ffcecbbea72909996df9e42134bb71fa31e9cd Mon Sep 17 00:00:00 2001
+From: test <test@test>
+Date: Wed, 30 Dec 2026 21:58:35 +0800
+Subject: [PATCH] media: i2c: imx363: add Pixel 3 2016x1512 2x2-binned 60fps
+ mode
+
+Full-resolution 4032x3024 readout on IMX363 takes ~31.8 ms, causing strong rolling-shutter jello during panning. Add the factory Pixel 3 2016x1512 2x2-binned full-FOV 60 fps mode (366 MHz DDR link, 304 MHz VT clock, ~15.6 ms readout) from com.qti.sensormodule.metric_imx363.bin so userspace can preview with half the rolling-shutter skew while capturing full 12 MP stills.
+---
+ drivers/media/i2c/imx363.c | 120 +++++++++++++++++++++++++++++++++++++
+ 1 file changed, 120 insertions(+)
+
+diff --git a/drivers/media/i2c/imx363.c b/drivers/media/i2c/imx363.c
+index f41c62f..90f9e5f 100644
+--- a/drivers/media/i2c/imx363.c
++++ b/drivers/media/i2c/imx363.c
+@@ -33,11 +33,13 @@
+ 
+ /* V-timing */
+ #define IMX363_VTS_30FPS			3136
++#define IMX363_VTS_60FPS_BINNED			1608
+ #define IMX363_VTS_30FPS_HD			1296
+ #define IMX363_VTS_MAX				65525
+ 
+ /* HBLANK control - read only */
+ #define IMX363_PPL_DEFAULT			8832
++#define IMX363_PPL_BINNED			3144
+ 
+ #define IMX363_SENSOR_MODEL_ID			0x0363
+ 
+@@ -318,6 +320,95 @@ static const struct cci_reg_sequence mode_4032x3024_regs[] = {
+ 	{ CCI_REG8(0x0227), 0x00 },
+ };
+ 
++/*
++ * Google Pixel 3 (blueline) stock 2016x1512 2x2-binned full-FOV 60 fps mode
++ * (366 MHz DDR link, 304 MHz VT clock, ~15.6 ms rolling-shutter readout).
++ * Register 0x0101 is omitted so V4L2 HFLIP/VFLIP controls stay authoritative.
++ */
++static const struct cci_reg_sequence mode_2016_1512_regs[] = {
++	{ CCI_REG8(0x0112), 0x0a },
++	{ CCI_REG8(0x0113), 0x0a },
++	{ CCI_REG8(0x0114), 0x03 },
++	{ CCI_REG8(0x0220), 0x00 },
++	{ CCI_REG8(0x0221), 0x11 },
++	{ CCI_REG8(0x0340), 0x06 },
++	{ CCI_REG8(0x0341), 0x48 },
++	{ CCI_REG8(0x0342), 0x0c },
++	{ CCI_REG8(0x0343), 0x48 },
++	{ CCI_REG8(0x0381), 0x01 },
++	{ CCI_REG8(0x0383), 0x01 },
++	{ CCI_REG8(0x0385), 0x01 },
++	{ CCI_REG8(0x0387), 0x01 },
++	{ CCI_REG8(0x0900), 0x01 },
++	{ CCI_REG8(0x0901), 0x22 },
++	{ CCI_REG8(0x30f4), 0x02 },
++	{ CCI_REG8(0x30f5), 0x58 },
++	{ CCI_REG8(0x30f6), 0x00 },
++	{ CCI_REG8(0x30f7), 0x14 },
++	{ CCI_REG8(0x31a0), 0x00 },
++	{ CCI_REG8(0x31a5), 0x00 },
++	{ CCI_REG8(0x31a6), 0x00 },
++	{ CCI_REG8(0x560f), 0xff },
++	{ CCI_REG8(0x5856), 0x08 },
++	{ CCI_REG8(0x58d0), 0x10 },
++	{ CCI_REG8(0x734a), 0x01 },
++	{ CCI_REG8(0x734f), 0x2b },
++	{ CCI_REG8(0x7441), 0x55 },
++	{ CCI_REG8(0x7914), 0x03 },
++	{ CCI_REG8(0x7928), 0x04 },
++	{ CCI_REG8(0x7929), 0x04 },
++	{ CCI_REG8(0x793f), 0x03 },
++	{ CCI_REG8(0xbc7b), 0x18 },
++	{ CCI_REG8(0x0344), 0x00 },
++	{ CCI_REG8(0x0345), 0x00 },
++	{ CCI_REG8(0x0346), 0x00 },
++	{ CCI_REG8(0x0347), 0x00 },
++	{ CCI_REG8(0x0348), 0x0f },
++	{ CCI_REG8(0x0349), 0xbf },
++	{ CCI_REG8(0x034a), 0x0b },
++	{ CCI_REG8(0x034b), 0xcf },
++	{ CCI_REG8(0x034c), 0x07 },
++	{ CCI_REG8(0x034d), 0xe0 },
++	{ CCI_REG8(0x034e), 0x05 },
++	{ CCI_REG8(0x034f), 0xe8 },
++	{ CCI_REG8(0x0408), 0x00 },
++	{ CCI_REG8(0x0409), 0x00 },
++	{ CCI_REG8(0x040a), 0x00 },
++	{ CCI_REG8(0x040b), 0x00 },
++	{ CCI_REG8(0x040c), 0x07 },
++	{ CCI_REG8(0x040d), 0xe0 },
++	{ CCI_REG8(0x040e), 0x05 },
++	{ CCI_REG8(0x040f), 0xe8 },
++	{ CCI_REG8(0x319c), 0x00 },
++	{ CCI_REG8(0x7819), 0x00 },
++	{ CCI_REG8(0x8118), 0x00 },
++	{ CCI_REG8(0x8119), 0x02 },
++	{ CCI_REG8(0x811b), 0x01 },
++	{ CCI_REG8(0x0301), 0x03 },
++	{ CCI_REG8(0x0303), 0x02 },
++	{ CCI_REG8(0x0305), 0x04 },
++	{ CCI_REG8(0x0306), 0x00 },
++	{ CCI_REG8(0x0307), 0x4c },
++	{ CCI_REG8(0x0309), 0x0a },
++	{ CCI_REG8(0x030b), 0x02 },
++	{ CCI_REG8(0x030d), 0x04 },
++	{ CCI_REG8(0x030e), 0x00 },
++	{ CCI_REG8(0x030f), 0xf4 },
++	{ CCI_REG8(0x0310), 0x01 },
++	{ CCI_REG8(0x0202), 0x06 },
++	{ CCI_REG8(0x0203), 0x38 },
++	{ CCI_REG8(0x0224), 0x01 },
++	{ CCI_REG8(0x0225), 0xf4 },
++	{ CCI_REG8(0x0204), 0x00 },
++	{ CCI_REG8(0x0205), 0x00 },
++	{ CCI_REG8(0x0216), 0x00 },
++	{ CCI_REG8(0x0217), 0x00 },
++	{ CCI_REG8(0x020e), 0x01 },
++	{ CCI_REG8(0x020f), 0x00 },
++	{ CCI_REG8(0x0226), 0x01 },
++	{ CCI_REG8(0x0227), 0x00 },
++};
++
+ static const struct cci_reg_sequence mode_1920_1080_regs[] = {
+ 	{ CCS_R_BINNING_MODE, 1 },
+ 	{ CCS_R_BINNING_TYPE, 0x42 },
+@@ -375,6 +466,7 @@ static const struct regulator_bulk_data imx363_supplies[] = {
+ enum {
+ 	IMX363_LINK_FREQ_2300MBPS,
+ 	IMX363_LINK_FREQ_640MBPS,
++	IMX363_LINK_FREQ_366MHZ,
+ };
+ 
+ /*
+@@ -402,6 +494,7 @@ static u64 link_freq_to_pixel_rate(u64 f, const struct imx363_link_cfg *link_cfg
+ static const s64 link_freq_menu_items[] = {
+ 	[IMX363_LINK_FREQ_2300MBPS] = 636000000ULL,
+ 	[IMX363_LINK_FREQ_640MBPS] = 321000000ULL,
++	[IMX363_LINK_FREQ_366MHZ] = 366000000ULL,
+ };
+ 
+ #define REGS(_list) { .num_of_regs = ARRAY_SIZE(_list), .regs = _list, }
+@@ -433,6 +526,19 @@ static const struct imx363_link_freq_config link_freq_configs[] = {
+ 			},
+ 		}
+ 	},
++	[IMX363_LINK_FREQ_366MHZ] = {
++		.pixels_per_line = IMX363_PPL_BINNED,
++		.link_cfg = {
++			[IMX363_2_LANE_MODE] = {
++				.lf_to_pix_rate_factor = 2,
++				.reg_list = REGS(mipi_642mbps_24mhz_2l),
++			},
++			[IMX363_4_LANE_MODE] = {
++				.lf_to_pix_rate_factor = 4,
++				.reg_list = REGS(mipi_642mbps_24mhz_4l),
++			},
++		}
++	},
+ };
+ 
+ static const struct imx363_mode supported_modes[] = {
+@@ -450,6 +556,20 @@ static const struct imx363_mode supported_modes[] = {
+ 			.height = IMX363_PIXEL_ARRAY_HEIGHT,
+ 		},
+ 	},
++	{
++		.width = 2016,
++		.height = 1512,
++		.vts_def = IMX363_VTS_60FPS_BINNED,
++		.vts_min = IMX363_VTS_60FPS_BINNED,
++		.reg_list = REGS(mode_2016_1512_regs),
++		.link_freq_index = IMX363_LINK_FREQ_366MHZ,
++		.crop = {
++			.left = IMX363_PIXEL_ARRAY_LEFT,
++			.top = IMX363_PIXEL_ARRAY_TOP,
++			.width = IMX363_PIXEL_ARRAY_WIDTH,
++			.height = IMX363_PIXEL_ARRAY_HEIGHT,
++		},
++	},
+ 	{
+ 		.width = 1920,
+ 		.height = 1080,
+-- 
+2.98.0
+

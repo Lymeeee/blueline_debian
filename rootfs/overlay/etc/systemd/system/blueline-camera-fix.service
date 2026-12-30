@@ -1,6 +1,6 @@
 [Unit]
 Description=Sequentially bind Pixel 3 camera actuators, OIS, and imx355 sensors before braun
-After=systemd-udev-settle.service multi-user.target
+After=systemd-udev-settle.service
 Before=braun.service
 
 [Service]

@@ -1,0 +1,477 @@
+From 9a4b2b8da9077c55b1b00a2a9119131c6e031ea0 Mon Sep 17 00:00:00 2001
+From: Antigravity <antigravity@local>
+Date: Wed, 30 Dec 2026 22:02:01 +0800
+Subject: [PATCH] braun: preview in 2x2 binned mode and switch to full-res for
+ stills
+
+Query VIDIOC_SUBDEV_ENUM_FRAME_SIZE for an exact half-resolution mode
+(such as IMX363 2016x1512 @ 60 fps) and use it for live preview to cut
+rolling-shutter jello in half while keeping the same 1008x756 preview
+buffer size.
+
+Refresh active sensor timing in Device::open and measure actual frame
+line time from consecutive V4L2 buffer timestamps so exposure transfers
+accurately across preview and capture modes even when kernel PIXEL_RATE
+or HBLANK differs from the sensor PLL. Switch to full resolution for
+still captures and return to binned preview immediately after the burst
+is copied out.
+---
+ services/camera/braun/src/device.rs  |  67 ++++++++-
+ services/camera/braun/src/session.rs | 195 +++++++++++++++++++++------
+ services/camera/braun/src/v4l2.rs    |  42 ++++++
+ 3 files changed, 262 insertions(+), 42 deletions(-)
+
+diff --git a/services/camera/braun/src/device.rs b/services/camera/braun/src/device.rs
+index 4d78ec9..a8e3228 100644
+--- a/services/camera/braun/src/device.rs
++++ b/services/camera/braun/src/device.rs
+@@ -69,6 +69,11 @@ pub struct Device {
+     vblank_current: Cell<Option<i32>>,
+     /// Sensor lines reserved between VTS (`height + vblank`) and max exposure.
+     vblank_margin: u32,
++    /// Last dequeued frame sequence and kernel timestamp (us) for measuring
++    /// actual sensor line time when `PIXEL_RATE`/`HBLANK` differ from the PLL.
++    last_seq: Option<u32>,
++    last_ts_us: Option<i64>,
++    measured_line_us: Option<f32>,
+ }
+ 
+ // The mappings are only touched from the thread that owns the device.
+@@ -79,7 +84,7 @@ impl Device {
+     /// and starts streaming. When `gpu_dmabuf` is true, MediaTek buffers are
+     /// requested coherent (zero CPU cache invalidation per preview frame since
+     /// the GPU reads the DMA-BUF directly from DRAM).
+-    pub fn open(camera: Arc<Camera>, gpu_dmabuf: bool) -> io::Result<Self> {
++    pub fn open(mut camera: Arc<Camera>, gpu_dmabuf: bool) -> io::Result<Self> {
+         // Ensure any previously active OIS releases the shared gyro SPI bus
+         // before opening or streaming the next camera.
+         ois::arbiter().park_all();
+@@ -150,6 +155,28 @@ impl Device {
+             None => None,
+         };
+ 
++        // Refresh timing from the active subdev mode so binned preview modes
++        // and full-res capture modes each carry their own line time and limits.
++        if let (Ok(hblank), Ok(pixel_rate), Ok(exp_range)) = (
++            v4l2::value(&sensor, cid::HBLANK),
++            v4l2::value(&sensor, cid::PIXEL_RATE),
++            v4l2::range(&sensor, cid::EXPOSURE),
++        ) && pixel_rate > 0
++        {
++            let cam = Arc::make_mut(&mut camera);
++            cam.line_us = (cam.width as f32 + hblank as f32) / pixel_rate as f32 * 1e6;
++            cam.min_lines = exp_range.min.max(1) as u32;
++            let mut max_l = exp_range.max.max(1) as u32;
++            if let Ok(vb) = v4l2::value(&sensor, cid::VBLANK) {
++                let vts = cam.height.saturating_add(vb.max(0) as u32);
++                if max_l > vts {
++                    max_l = vts.saturating_sub(10).max(cam.min_lines);
++                }
++            }
++            cam.max_lines = max_l;
++            cam.line_step = exp_range.step.max(1) as u32;
++        }
++
+         let mut format = Format {
+             kind: v4l2::BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+             _pad: 0,
+@@ -208,6 +235,9 @@ impl Device {
+             vblank_max,
+             vblank_current: Cell::new(vblank_default),
+             vblank_margin,
++            last_seq: None,
++            last_ts_us: None,
++            measured_line_us: None,
+         };
+         for index in 0..request.count {
+             let mut planes = [Plane::default(); 1];
+@@ -323,6 +353,7 @@ impl Device {
+         let mut planes = [Plane::default(); 1];
+         let mut buffer = self.buffer(0, &mut planes);
+         ioctl(&self.video, v4l2::VIDIOC_DQBUF, &mut buffer)?;
++        self.record_timestamp(&buffer);
+         let mut index = buffer.index;
+         if drain {
+             for _ in 0..self.buffers.len() {
+@@ -334,6 +365,7 @@ impl Device {
+                 self.queue(index)?;
+                 let mut next = self.buffer(0, &mut planes);
+                 ioctl(&self.video, v4l2::VIDIOC_DQBUF, &mut next)?;
++                self.record_timestamp(&next);
+                 index = next.index;
+             }
+         }
+@@ -350,6 +382,39 @@ impl Device {
+         })
+     }
+ 
++    fn record_timestamp(&mut self, buffer: &Buffer) {
++        let ts_us = buffer.timestamp.tv_sec as i64 * 1_000_000 + buffer.timestamp.tv_usec as i64;
++        if ts_us <= 0 {
++            return;
++        }
++        if let (Some(prev_seq), Some(prev_ts), Some(def_vb)) =
++            (self.last_seq, self.last_ts_us, self.vblank_default)
++            && buffer.sequence == prev_seq.wrapping_add(1)
++            && self.vblank_current.get() == Some(def_vb)
++            && ts_us > prev_ts
++        {
++            let dt_us = (ts_us - prev_ts) as f32;
++            let vts = (self.camera.height as i64 + def_vb as i64).max(1) as f32;
++            let line_us = dt_us / vts;
++            let nominal = self.camera.line_us.max(1.0);
++            if line_us >= nominal * 0.25 && line_us <= nominal * 4.0 {
++                self.measured_line_us = Some(match self.measured_line_us {
++                    Some(prev) if line_us < prev * 1.25 => prev * 0.75 + line_us * 0.25,
++                    Some(prev) => prev,
++                    None => line_us,
++                });
++            }
++        }
++        self.last_seq = Some(buffer.sequence);
++        self.last_ts_us = Some(ts_us);
++    }
++
++    /// Measured active line time in microseconds, falling back to the kernel's
++    /// reported `line_us` until consecutive frames have been observed.
++    pub fn line_us(&self) -> f32 {
++        self.measured_line_us.unwrap_or(self.camera.line_us)
++    }
++
+     /// Bytes per row of a frame.
+     pub fn stride(&self) -> usize {
+         self.stride
+diff --git a/services/camera/braun/src/session.rs b/services/camera/braun/src/session.rs
+index 820fa30..d5b5eb0 100644
+--- a/services/camera/braun/src/session.rs
++++ b/services/camera/braun/src/session.rs
+@@ -904,6 +904,30 @@ struct Session {
+     client_v2: bool,
+ }
+ 
++/// Returns a half-resolution 2x2-binned `Camera` clone when the sensor
++/// advertises an exact full-FOV mode at half dimensions (e.g. IMX363
++/// `2016x1512` @ 60 fps for low-jello preview while stills capture at full
++/// `4032x3024`).
++fn preview_camera(camera: &Arc<Camera>) -> Arc<Camera> {
++    if !camera.width.is_multiple_of(2) || !camera.height.is_multiple_of(2) {
++        return camera.clone();
++    }
++    let (pw, ph) = (camera.width / 2, camera.height / 2);
++    let Ok(graph) = crate::media::Graph::open(&camera.media) else {
++        return camera.clone();
++    };
++    let Ok(sensor) = graph.node(&camera.entity) else {
++        return camera.clone();
++    };
++    if !crate::v4l2::has_subdev_size(&sensor, 0, pw, ph, camera.bayer.mbus_code()) {
++        return camera.clone();
++    }
++    let mut preview = (**camera).clone();
++    preview.width = pw;
++    preview.height = ph;
++    Arc::new(preview)
++}
++
+ /// Sends `reply` on `socket`; a client that left hears nothing.
+ fn tell(socket: &OwnedFd, reply: &Reply) {
+     let _ = proto::send(socket.as_fd(), &reply.encode(), &[]);
+@@ -983,24 +1007,36 @@ impl Session {
+         let failed = |error: std::io::Error| format!("{}: {error}", camera.name);
+         let gpu = gpu();
+         let gpu_dmabuf = gpu.as_ref().is_some_and(|gpu| gpu.supports_dmabuf());
+-        let mut device = Device::open(camera.clone(), gpu_dmabuf).map_err(failed)?;
+-        let mut gpu_session = gpu.as_ref().and_then(|gpu| {
+-            match gpu.open_session(
+-                &camera,
+-                device.stride(),
+-                &device.dmabufs(),
+-                device.max_frame_bytes(),
+-            ) {
+-                Ok(session) => Some(session),
+-                Err(error) => {
+-                    eprintln!(
+-                        "braun: {}: GPU session failed ({error}); using CPU",
+-                        camera.id
+-                    );
+-                    None
++        let open_gpu = |device: &Device| {
++            gpu.as_ref().and_then(|gpu| {
++                match gpu.open_session(
++                    &device.camera,
++                    device.stride(),
++                    &device.dmabufs(),
++                    device.max_frame_bytes(),
++                ) {
++                    Ok(session) => Some(session),
++                    Err(error) => {
++                        eprintln!(
++                            "braun: {}: GPU session failed ({error}); using CPU",
++                            camera.id
++                        );
++                        None
++                    }
+                 }
+-            }
+-        });
++            })
++        };
++        let mut device = Device::open(preview_camera(&camera), gpu_dmabuf).map_err(failed)?;
++        let mut preview_cam = device.camera.clone();
++        let binned_preview =
++            preview_cam.width != camera.width || preview_cam.height != camera.height;
++        if binned_preview {
++            eprintln!(
++                "braun: {}: using {}x{} preview mode (capture {}x{})",
++                camera.id, preview_cam.width, preview_cam.height, camera.width, camera.height
++            );
++        }
++        let mut gpu_session = open_gpu(&device);
+         // Hardware flash LED is only associated with rear-facing cameras.
+         // Dropping `flash_led` on stream exit always turns the LED off.
+         let mut flash_led = (camera.facing == Facing::Back)
+@@ -1012,10 +1048,14 @@ impl Session {
+             let _ = led.set_torch(true);
+         }
+ 
+-        let mut exposure = Exposure::of(20_000.0, &camera);
++        let mut exposure = Exposure::of(20_000.0, &device.camera);
+         if self.manual_exposure_us.is_some() || self.manual_gain.is_some() {
+-            exposure =
+-                isp::manual_exposure(self.manual_exposure_us, self.manual_gain, exposure, &camera);
++            exposure = isp::manual_exposure(
++                self.manual_exposure_us,
++                self.manual_gain,
++                exposure,
++                &device.camera,
++            );
+         }
+         device
+             .expose(exposure.lines, exposure.gain)
+@@ -1041,7 +1081,7 @@ impl Session {
+         };
+         device.focus(focus).map_err(failed)?;
+ 
+-        let slot_bytes = isp::largest_preview(&camera);
++        let slot_bytes = isp::largest_preview(&camera).max(isp::largest_preview(&device.camera));
+         let mut shared = Shared::create(SLOTS * slot_bytes).map_err(failed)?;
+         let mut held = [false; SLOTS];
+         let sensors = if camera.facing != Facing::External && crate::profile::follow_orientation() {
+@@ -1219,7 +1259,7 @@ impl Session {
+                                 self.manual_exposure_us,
+                                 self.manual_gain,
+                                 exposure,
+-                                &camera,
++                                &device.camera,
+                             );
+                             if exposure_changed(exposure, next) {
+                                 exposure = next;
+@@ -1306,26 +1346,99 @@ impl Session {
+             }
+             // A photo waits for the focus sweep: it is taken at the lens's
+             // sharpest position.
+-            if sweep.is_none() {
+-                for (shot, size, fds) in shots.drain(..) {
+-                    self.shoot(
+-                        shot,
+-                        size,
+-                        fds,
+-                        camera.rotation,
+-                        &mut device,
+-                        exposure,
+-                        last_high,
+-                        last_demand,
+-                        &rendering,
+-                        &mut flash_led,
+-                    )
+-                    .map_err(failed)?;
+-                    // Back to the preview's exposure.
++            if sweep.is_none() && !shots.is_empty() {
++                if binned_preview {
++                    let prev_lines = exposure.lines as f32;
++                    let prev_line_us = device.line_us();
++                    let prev_gain = exposure.gain;
++                    let prev_digital = exposure.digital;
++                    let prev_rotation = device.camera.rotation;
++
++                    // Release GPU DMA-BUF imports and stop the preview stream
++                    // before switching the sensor to full resolution.
++                    gpu_session = None;
++                    drop(device);
++
++                    let mut cap_device = Device::open(camera.clone(), false).map_err(failed)?;
++                    cap_device.focus(focus).map_err(failed)?;
++                    // Settle initial full-res frames and measure real line time
++                    // so exposure transfers accurately even when kernel
++                    // pixel_rate/hblank differs from the sensor PLL.
++                    for _ in 0..3 {
++                        cap_device.frame().map_err(failed)?;
++                    }
++                    let cap_line_us = cap_device.line_us().max(1e-6);
++                    let equiv_cap_lines = prev_lines * (prev_line_us / cap_line_us);
++                    let equiv_total =
++                        equiv_cap_lines * cap_device.camera.line_us * prev_gain * prev_digital;
++                    let mut cap_exp = Exposure::of(equiv_total, &cap_device.camera);
++                    if self.manual_exposure_us.is_some() || self.manual_gain.is_some() {
++                        cap_exp = isp::manual_exposure(
++                            self.manual_exposure_us,
++                            self.manual_gain,
++                            cap_exp,
++                            &cap_device.camera,
++                        );
++                    }
++                    cap_device
++                        .expose(cap_exp.lines, cap_exp.gain)
++                        .map_err(failed)?;
++                    cap_device.latest_frame().map_err(failed)?;
++                    for _ in 0..SETTLE {
++                        cap_device.frame().map_err(failed)?;
++                    }
++
++                    for (shot, size, fds) in shots.drain(..) {
++                        self.shoot(
++                            shot,
++                            size,
++                            fds,
++                            camera.rotation,
++                            &mut cap_device,
++                            cap_exp,
++                            last_high,
++                            last_demand,
++                            &rendering,
++                            &mut flash_led,
++                        )
++                        .map_err(failed)?;
++                        cap_device
++                            .expose(cap_exp.lines, cap_exp.gain)
++                            .map_err(failed)?;
++                    }
++                    drop(cap_device);
++
++                    let mut prev_cfg = (*preview_cam).clone();
++                    prev_cfg.rotation = prev_rotation;
++                    device = Device::open(Arc::new(prev_cfg), gpu_dmabuf).map_err(failed)?;
++                    preview_cam = device.camera.clone();
++                    device.focus(focus).map_err(failed)?;
+                     device
+                         .expose(exposure.lines, exposure.gain)
+                         .map_err(failed)?;
++                    gpu_session = open_gpu(&device);
+                     since_exposure = 0;
++                } else {
++                    for (shot, size, fds) in shots.drain(..) {
++                        self.shoot(
++                            shot,
++                            size,
++                            fds,
++                            camera.rotation,
++                            &mut device,
++                            exposure,
++                            last_high,
++                            last_demand,
++                            &rendering,
++                            &mut flash_led,
++                        )
++                        .map_err(failed)?;
++                        // Back to the preview's exposure.
++                        device
++                            .expose(exposure.lines, exposure.gain)
++                            .map_err(failed)?;
++                        since_exposure = 0;
++                    }
+                 }
+             }
+ 
+@@ -1391,7 +1504,7 @@ impl Session {
+             } else {
+                 since_exposure += 1;
+                 if since_exposure >= AE_EVERY {
+-                    match isp::meter_with_ev(&stats, exposure, &camera, self.ev, spot_luma) {
++                    match isp::meter_with_ev(&stats, exposure, &device.camera, self.ev, spot_luma) {
+                         Some(auto_next) => {
+                             let next = if self.manual_exposure_us.is_some()
+                                 || self.manual_gain.is_some()
+@@ -1400,7 +1513,7 @@ impl Session {
+                                     self.manual_exposure_us,
+                                     self.manual_gain,
+                                     auto_next,
+-                                    &camera,
++                                    &device.camera,
+                                 )
+                             } else {
+                                 auto_next
+@@ -1528,7 +1641,7 @@ impl Session {
+             telemetry_frames += 1;
+             if self.client_v2 && (telemetry_dirty || telemetry_frames >= TELEMETRY_EVERY) {
+                 let telemetry = Reply::Telemetry(Telemetry {
+-                    exposure_us: (exposure.lines as f32 * camera.line_us).round().max(1.0) as u32,
++                    exposure_us: (exposure.lines as f32 * device.line_us()).round().max(1.0) as u32,
+                     gain: exposure.gain,
+                     digital_gain: exposure.digital,
+                     wb_kelvin: rendering.ct.round().clamp(1000.0, 20_000.0) as u32,
+diff --git a/services/camera/braun/src/v4l2.rs b/services/camera/braun/src/v4l2.rs
+index 3f3a0d3..4153393 100644
+--- a/services/camera/braun/src/v4l2.rs
++++ b/services/camera/braun/src/v4l2.rs
+@@ -71,9 +71,50 @@ struct SubdevFormat {
+ 
+ const VIDIOC_SUBDEV_G_FMT: libc::c_ulong = iowr(b'V', 4, size_of::<SubdevFormat>());
+ const VIDIOC_SUBDEV_S_FMT: libc::c_ulong = iowr(b'V', 5, size_of::<SubdevFormat>());
++const VIDIOC_SUBDEV_ENUM_FRAME_SIZE: libc::c_ulong =
++    iowr(b'V', 74, size_of::<SubdevFrameSizeEnum>());
+ const SUBDEV_FORMAT_ACTIVE: u32 = 1;
+ pub const FIELD_NONE: u32 = 1;
+ 
++#[repr(C)]
++#[derive(Default)]
++struct SubdevFrameSizeEnum {
++    index: u32,
++    pad: u32,
++    code: u32,
++    min_width: u32,
++    max_width: u32,
++    min_height: u32,
++    max_height: u32,
++    which: u32,
++    stream: u32,
++    reserved: [u32; 7],
++}
++
++/// Whether `subdev` advertises `(width, height)` for `code` on `pad`.
++pub fn has_subdev_size(subdev: &File, pad: u32, width: u32, height: u32, code: u32) -> bool {
++    for index in 0..32 {
++        let mut fse = SubdevFrameSizeEnum {
++            index,
++            pad,
++            code,
++            which: SUBDEV_FORMAT_ACTIVE,
++            ..Default::default()
++        };
++        if ioctl(subdev, VIDIOC_SUBDEV_ENUM_FRAME_SIZE, &mut fse).is_err() {
++            return false;
++        }
++        if width >= fse.min_width
++            && width <= fse.max_width
++            && height >= fse.min_height
++            && height <= fse.max_height
++        {
++            return true;
++        }
++    }
++    false
++}
++
+ /// The active format on `pad` of a subdevice.
+ pub fn subdev_format(subdev: &File, pad: u32) -> io::Result<MbusFormat> {
+     let mut format = SubdevFormat {
+@@ -326,6 +367,7 @@ pub const MEMORY_MMAP: u32 = 1;
+ pub const MEMORY_FLAG_NON_COHERENT: u8 = 1;
+ 
+ const _: () = assert!(size_of::<SubdevFormat>() == 88);
++const _: () = assert!(size_of::<SubdevFrameSizeEnum>() == 64);
+ const _: () = assert!(size_of::<QueryExtCtrl>() == 232);
+ const _: () = assert!(size_of::<ExtControl>() == 20);
+ const _: () = assert!(size_of::<ExtControls>() == 32);
+-- 
+2.98.0
+
