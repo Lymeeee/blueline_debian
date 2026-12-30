@@ -72,6 +72,9 @@ fi
 if [ -f /usr/share/blueline/defaults/plymouthd.conf ]; then
   install -Dm644 /usr/share/blueline/defaults/plymouthd.conf /etc/plymouth/plymouthd.conf
 fi
+# Clean up broken --retain-splash override if upgraded from a5d4143
+rm -f /etc/systemd/system/plymouth-quit.service.d/retain-splash.conf
+rmdir /etc/systemd/system/plymouth-quit.service.d 2>/dev/null || true
 if [ -d /run/systemd/system ]; then
   systemd-tmpfiles --create /usr/lib/tmpfiles.d/blueline-power.conf 2>/dev/null || \
     install -d -m 2775 -o root -g plugdev /var/lib/blueline || true

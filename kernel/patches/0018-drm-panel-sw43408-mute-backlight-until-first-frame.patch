@@ -1,24 +1,26 @@
 From: blueline_debian <blueline-ci@github-actions>
-Subject: [PATCH] drm/panel: lg-sw43408: blank OLED via DCS 0x22 until clean frames fill GRAM
+Subject: [PATCH] drm/panel: lg-sw43408: blank OLED via DCS 0x22 across ABL handoff and DISPON
 
 On Google Pixel 3 (blueline), the LG SW43408 command-mode DSC OLED panel
-retains uninitialized GRAM across reset in sw43408_prepare(). Because
-drm_panel_enable() sends DISPON (0x29) before DPU flushes the first clean
-frame into GRAM, the DDIC briefly decodes random GRAM as horizontal DSC
-slice snow bars during boot/reboot/wake handoff.
+exhibits two horizontal snow-bar flashes during power-up:
+1. During cold boot handoff from ABL, the bootloader leaves the panel
+   awake and emitting (DISPON active); asserting hardware reset directly
+   glitches the live DSC OLED source drivers for ~1 frame.
+2. Across reset/DISPON (0x29), GRAM contains uninitialized random data
+   until DPU clocks the first clean DSC frame.
 
-Zeroing DBV (0x51 0x00 0x00) alone with a short 60 ms delay is not enough:
-on SW43408, DBV=0 still emits minimum OLED luminance, and 60 ms can expire
-before early-boot frames finish clocking into GRAM. Instead, use the
-panel's hardware ALL_PIXELS_OFF command (DCS 0x22, matching Pixel 3's
-downstream LP-off sequence) together with DBV=0 across DISPON (0x29) so
-OLED emission stays at true 0-nit black while TE and DSC GRAM writes stay
-active. After unmute_delay_ms (default 250 ms, tunable via module param),
-send MIPI_DCS_ENTER_NORMAL_MODE (0x13), wait one TE frame, and restore
-backlight brightness. Also blank with 0x22 + DBV=0 in sw43408_disable().
+Fix both:
+- On the first sw43408_prepare() after probe (while DSI host is already
+  powered on via prepare_prev_first), send best-effort ALL_PIXELS_OFF
+  (DCS 0x22), DBV=0, DISPLAY_OFF (0x28), SLEEP_IN (0x10), and 100 ms
+  settle before asserting hardware reset.
+- Keep OLED pixels hardware-blanked via DCS 0x22 + DBV=0 across DISPON
+  (0x29) until unmute_delay_ms (default 250 ms, tunable via module param),
+  then send MIPI_DCS_ENTER_NORMAL_MODE (0x13), wait one TE frame, and
+  restore backlight brightness. Also blank with 0x22 + DBV=0 in disable.
 ---
 diff --git a/drivers/gpu/drm/panel/panel-lg-sw43408.c b/drivers/gpu/drm/panel/panel-lg-sw43408.c
-index 12fbcac..68851aa 100644
+index 12fbcac..b00fbea 100644
 --- a/drivers/gpu/drm/panel/panel-lg-sw43408.c
 +++ b/drivers/gpu/drm/panel/panel-lg-sw43408.c
 @@ -8,9 +8,12 @@
@@ -49,7 +51,7 @@ index 12fbcac..68851aa 100644
  enum {
  	SW43408_SUPPLY_VDDI,
  	SW43408_SUPPLY_VPNL,
-@@ -47,6 +58,11 @@ struct sw43408_panel {
+@@ -47,6 +58,12 @@ struct sw43408_panel {
  	struct gpio_desc *reset_gpio;
  
  	struct drm_dsc_config dsc;
@@ -58,10 +60,11 @@ index 12fbcac..68851aa 100644
 +	struct delayed_work bl_unmute_work;
 +	bool enabled;
 +	bool bl_muted;
++	bool first_prepare;
  };
  
  static inline struct sw43408_panel *to_panel_info(struct drm_panel *panel)
-@@ -54,11 +70,60 @@ static inline struct sw43408_panel *to_panel_info(struct drm_panel *panel)
+@@ -54,11 +71,60 @@ static inline struct sw43408_panel *to_panel_info(struct drm_panel *panel)
  	return container_of(panel, struct sw43408_panel, base);
  }
  
@@ -122,7 +125,7 @@ index 12fbcac..68851aa 100644
  	mipi_dsi_dcs_set_display_off_multi(&ctx);
  
  	mipi_dsi_dcs_enter_sleep_mode_multi(&ctx);
-@@ -199,6 +264,13 @@ static int sw43408_program(struct drm_panel *panel)
+@@ -199,6 +265,13 @@ static int sw43408_program(struct drm_panel *panel)
  	 */
  	mipi_dsi_compression_mode_ext_multi(&ctx, true,
  					    MIPI_DSI_COMPRESSION_DSC, 1);
@@ -136,7 +139,7 @@ index 12fbcac..68851aa 100644
  	return ctx.accum_err;
  }
  
-@@ -207,9 +279,34 @@ static int sw43408_enable(struct drm_panel *panel)
+@@ -207,9 +280,34 @@ static int sw43408_enable(struct drm_panel *panel)
  	struct sw43408_panel *sw43408 = to_panel_info(panel);
  	struct mipi_dsi_multi_context ctx = { .dsi = sw43408->link };
  
@@ -171,7 +174,7 @@ index 12fbcac..68851aa 100644
  	return ctx.accum_err;
  }
  
-@@ -230,6 +327,10 @@ static int sw43408_prepare(struct drm_panel *panel)
+@@ -230,6 +328,10 @@ static int sw43408_prepare(struct drm_panel *panel)
  	struct regulator *vpnl = ctx->supplies[SW43408_SUPPLY_VPNL].consumer;
  	int ret;
  
@@ -182,7 +185,32 @@ index 12fbcac..68851aa 100644
  	ret = regulator_enable(vddi);
  	if (ret < 0)
  		return ret;
-@@ -314,11 +415,15 @@ static int sw43408_backlight_update_status(struct backlight_device *bl)
+@@ -245,6 +347,24 @@ static int sw43408_prepare(struct drm_panel *panel)
+ 
+ 	usleep_range(5000, 6000);
+ 
++	if (ctx->first_prepare) {
++		/*
++		 * Pixel 3 ABL hands off with the panel awake and emitting
++		 * (DISPON active). Asserting hardware reset while the DSC OLED
++		 * driver is live causes a brief horizontal snow bar flash.
++		 * Best-effort blank and sleep-in the DDIC before resetting.
++		 */
++		struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->link };
++
++		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, SW43408_DCS_ALL_PIXELS_OFF);
++		if (!dsi_ctx.accum_err)
++			mipi_dsi_dcs_set_display_brightness_large(ctx->link, 0);
++		mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
++		mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
++		mipi_dsi_msleep(&dsi_ctx, 100);
++		ctx->first_prepare = false;
++	}
++
+ 	sw43408_reset(ctx);
+ 
+ 	ret = sw43408_program(panel);
+@@ -314,11 +434,15 @@ static int sw43408_backlight_update_status(struct backlight_device *bl)
  {
  	struct sw43408_panel *ctx = bl_get_data(bl);
  	u16 brightness = backlight_get_brightness(bl);
@@ -201,13 +229,14 @@ index 12fbcac..68851aa 100644
  }
  
  static const struct backlight_ops sw43408_backlight_ops = {
-@@ -413,8 +518,15 @@ static int sw43408_probe(struct mipi_dsi_device *dsi)
+@@ -413,8 +537,16 @@ static int sw43408_probe(struct mipi_dsi_device *dsi)
  	dsi->lanes = 4;
  
  	ctx->link = dsi;
 +	mutex_init(&ctx->bl_lock);
 +	INIT_DELAYED_WORK(&ctx->bl_unmute_work, sw43408_bl_unmute_work);
 +	ctx->bl_muted = true;
++	ctx->first_prepare = true;
  	mipi_dsi_set_drvdata(dsi, ctx);
  
 +	ret = devm_add_action_or_reset(&dsi->dev, sw43408_cancel_bl_work, ctx);

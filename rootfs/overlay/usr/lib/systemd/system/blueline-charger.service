@@ -7,7 +7,7 @@ ConditionPathExists=/usr/libexec/blueline-charger
 [Service]
 Type=simple
 ExecStartPre=-/usr/bin/plymouth quit --wait
-ExecStart=/usr/libexec/blueline-charger
+ExecStart=/usr/libexec/blueline-charger ui
 Restart=no
 StandardInput=null
 StandardOutput=journal

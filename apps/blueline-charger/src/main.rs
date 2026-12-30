@@ -1309,7 +1309,7 @@ fn main() {
                 1
             }
         }
-        "ui" => run_charger_ui(&args[1..]),
+        "ui" => run_charger_ui(args.get(1..).unwrap_or(&[])),
         _ => run_charger_ui(&args),
     };
     std::process::exit(rc);
