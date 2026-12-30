@@ -6,7 +6,9 @@ ConditionPathExists=/usr/libexec/blueline-charger
 
 [Service]
 Type=simple
+ExecStartPre=-/bin/sh -c 'printf "\033[2J\033[H\033[?25l" > /dev/tty1 2>/dev/null || true; printf "\033[2J\033[H\033[?25l" > /dev/tty7 2>/dev/null || true'
 ExecStartPre=-/usr/bin/plymouth quit --wait
+ExecStartPre=-/usr/bin/chvt 7
 ExecStart=/usr/libexec/blueline-charger ui
 Restart=no
 StandardInput=null
