@@ -1,0 +1,498 @@
+From 29290dfb0b607c6a420a12eba49bfd159b9ad0d4 Mon Sep 17 00:00:00 2001
+From: Antigravity <antigravity@local>
+Date: Sat, 2 Jan 2027 15:10:26 +0800
+Subject: [PATCH] braun: stabilize 60fps AE and smooth continuous AF without
+ hunting
+
+At 60 fps binned preview (16.6 ms/frame), IMX363 + qcom-camss exposure
+and VCM writes require more frames to land than at 30 fps:
+
+1. AE anti-oscillation: raise AE cadence to 6 frames (100 ms) in binned
+   60 fps preview (4 frames at 30 fps) so sensor exposure/gain writes
+   fully land before re-metering and 100/120 Hz AC light ripple cannot
+   beat with AE. Add settled-state hysteresis requiring 2 consecutive
+   same-direction cycles for small (<15%) nudges while keeping large
+   (>15%) scene brightness changes immediate.
+2. AF settle & zero-hunting CAF: add +1 settle frame per VCM move at
+   60 fps (50 ms/step) so focus_score never measures mid-flight frames;
+   wait 4 frames after a sweep finishes before sampling caf_baseline so
+   the final parabolic move lands first; never trigger CAF on sharpness
+   rises (only drops or mean-normalized framing changes); gate
+   sharpness-drop triggers on AE stability while letting sig_diff track
+   motion continuously; eliminate HillProbe's dead zone with noise-safe
+   3%/3.5% thresholds and balanced 450 ms / 350 ms cooldowns.
+---
+ services/camera/braun/src/session.rs | 298 +++++++++++++++++++--------
+ 1 file changed, 214 insertions(+), 84 deletions(-)
+
+diff --git a/services/camera/braun/src/session.rs b/services/camera/braun/src/session.rs
+index d5b5eb0..500d80b 100644
+--- a/services/camera/braun/src/session.rs
++++ b/services/camera/braun/src/session.rs
+@@ -28,25 +28,30 @@ use crate::proto::{
+ /// Fresh frames the sensor takes to apply new exposure and analogue gain
+ /// controls cleanly after draining already-completed V4L2 buffers.
+ const SETTLE: usize = 4;
+-/// Auto exposure looks again after this many frames, once the last change
+-/// has landed.
+-const AE_EVERY: usize = 3;
++/// Auto exposure waits at least this many frames after an exposure change so
++/// sensor + V4L2 pipeline latency (`SETTLE = 4`) fully lands before re-metering.
++const AE_EVERY: usize = 4;
++/// In 60 fps binned preview (16.6 ms/frame), wait 6 frames (100 ms) so IMX363
++/// exposure/gain writes have fully settled and 100/120 Hz AC light ripple
++/// cannot induce limit-cycle AE flicker.
++const AE_EVERY_HIGH_FPS: usize = 6;
+ /// Emit live telemetry every N frames (and immediately on control changes).
+ const TELEMETRY_EVERY: usize = 6;
+-/// Continuous AF: check scene stability every N frames, requiring 2 consecutive
+-/// triggers so dim-room noise never causes focus hunting.
+-const CAF_CHECK_EVERY: u64 = 5;
+-const CAF_COOLDOWN_AUTO: Duration = Duration::from_millis(1000);
+-const CAF_COOLDOWN_CONTINUOUS: Duration = Duration::from_millis(650);
++/// Continuous AF: check scene stability every N frames (50 ms at 60 fps),
++/// requiring sustained change so hand shake or AE never causes focus hunting.
++const CAF_CHECK_EVERY: u64 = 3;
++const CAF_COOLDOWN_AUTO: Duration = Duration::from_millis(450);
++const CAF_COOLDOWN_CONTINUOUS: Duration = Duration::from_millis(350);
+ const CAF_TAP_HOLD: Duration = Duration::from_secs(2);
+-/// Coarse focus sweep covers the lens travel in ~16 steps (fine refines at 1/4
++/// Coarse focus sweep covers the lens travel in ~12 steps (fine refines at 1/4
+ /// coarse step, then finishes with parabolic 3-point sub-step interpolation).
+-const COARSE_STEPS: u32 = 16;
++const COARSE_STEPS: u32 = 12;
+ const FINE_DIV: u32 = 4;
+-const HILL_STEPS: u32 = 28;
+-/// Maximum frames an AF search holds while auto exposure makes an initial big
+-/// jump. The focus metric is luminance-normalized, so a short hold is enough.
+-const SWEEP_HOLD: usize = 6;
++const HILL_STEPS: u32 = 24;
++/// Maximum frames an initial coarse AF search holds while auto exposure makes
++/// its first big jump. The focus metric is luminance-normalized, so a short
++/// hold is enough and CAF hill-climbs never stall on AE.
++const SWEEP_HOLD: usize = 3;
+ /// Preview slots: one being written, one with the client, one spare.
+ const SLOTS: usize = 3;
+ 
+@@ -210,6 +215,12 @@ fn exposure_changed(a: Exposure, b: Exposure) -> bool {
+     a.lines != b.lines || (a.gain - b.gain).abs() > 0.01 || (a.digital - b.digital).abs() > 0.01
+ }
+ 
++fn exposure_ratio(prev: Exposure, next: Exposure) -> f32 {
++    let prev_ev = (prev.lines.max(1) as f32) * prev.gain.max(1.0) * prev.digital.max(0.01);
++    let next_ev = (next.lines.max(1) as f32) * next.gain.max(1.0) * next.digital.max(0.01);
++    next_ev / prev_ev.max(1e-6)
++}
++
+ fn is_low_light(exposure: Exposure) -> bool {
+     exposure.gain >= 4.0 || exposure.digital > 1.05
+ }
+@@ -611,6 +622,10 @@ impl Sweep {
+         self.travel.end().saturating_sub(*self.travel.start())
+     }
+ 
++    fn is_coarse(&self) -> bool {
++        matches!(self.phase, AfPhase::Coarse { .. })
++    }
++
+     fn start_fine(&mut self, best: u32, half_width: u32, current: u32) -> AfAction {
+         // Keep the fine bracket tight (~5 points) and finish with 3-point
+         // parabolic interpolation for sub-step accuracy in ~8-10 frames.
+@@ -717,9 +732,9 @@ impl Sweep {
+                 let m_sc = if m_pos != c_pos { score } else { c_sc };
+                 let step_sz = *step;
+ 
+-                // Already seated on a crisp local peak: fit parabola directly.
++                // Already seated on a local peak: fit parabola directly.
+                 let min_side = p_sc.min(m_sc);
+-                if c_sc >= p_sc * 1.02 && c_sc >= m_sc * 1.02 && c_sc > min_side * 1.04 + 1e-4 {
++                if c_sc >= p_sc && c_sc >= m_sc && c_sc > min_side * 1.03 + 1e-4 {
+                     let mut pts = vec![(m_pos, m_sc), (c_pos, c_sc), (p_pos, p_sc)];
+                     pts.sort_by_key(|&(pos, _)| pos);
+                     pts.dedup_by_key(|p| p.0);
+@@ -732,7 +747,7 @@ impl Sweep {
+                 }
+ 
+                 // Clear upward slope on one side: climb monotonically.
+-                if p_sc > c_sc * 1.04 && p_sc >= m_sc {
++                if p_sc > c_sc * 1.035 && p_sc >= m_sc {
+                     let next_step = (step_sz * 3 / 2).max(step_sz + 1).min(self.coarse_step * 2);
+                     let next_pos = p_pos.saturating_add(next_step).min(hi);
+                     if next_pos == p_pos {
+@@ -749,7 +764,7 @@ impl Sweep {
+                     };
+                     return AfAction::Move(next_pos, settle_frames(current, next_pos, span));
+                 }
+-                if m_sc > c_sc * 1.04 {
++                if m_sc > c_sc * 1.035 {
+                     let next_step = (step_sz * 3 / 2).max(step_sz + 1).min(self.coarse_step * 2);
+                     let next_pos = m_pos.saturating_sub(next_step).max(lo);
+                     if next_pos == m_pos {
+@@ -1093,7 +1108,15 @@ impl Session {
+         };
+         let mut announced = None;
+         let tone = Tone::new();
++        let ae_every = if binned_preview {
++            AE_EVERY_HIGH_FPS
++        } else {
++            AE_EVERY
++        };
++        let af_extra_wait = usize::from(binned_preview);
++        let post_sweep_settle = if binned_preview { 4usize } else { 2usize };
+         let mut since_exposure = 0;
++        let mut ae_dir_streak: i8 = 0;
+         // Auto exposure has had a look with nothing to change.
+         let mut settled =
+             self.ae_lock || (self.manual_exposure_us.is_some() && self.manual_gain.is_some());
+@@ -1103,6 +1126,7 @@ impl Session {
+         let mut telemetry_frames = 0usize;
+         let mut telemetry_dirty = true;
+         let mut caf_baseline: Option<(f32, f32, Option<[f32; isp::ZONES_X * isp::ZONES_Y]>)> = None;
++        let mut caf_post_sweep_wait = post_sweep_settle;
+         let mut caf_trigger_streak = 0u32;
+         let mut caf_needs_refocus = false;
+         let mut caf_last_sweep = Instant::now();
+@@ -1226,13 +1250,17 @@ impl Session {
+                     Request::SetEv(ev) => {
+                         self.client_v2 = true;
+                         self.ev = sanitize_ev(ev);
+-                        since_exposure = AE_EVERY;
++                        since_exposure = ae_every;
++                        ae_dir_streak = 0;
++                        settled = false;
+                         telemetry_dirty = true;
+                     }
+                     Request::Meter(point) => {
+                         self.client_v2 = true;
+                         self.meter_point = sanitize_point(point);
+-                        since_exposure = AE_EVERY;
++                        since_exposure = ae_every;
++                        ae_dir_streak = 0;
++                        settled = false;
+                         telemetry_dirty = true;
+                     }
+                     Request::SetLocks { ae, af, awb } => {
+@@ -1245,8 +1273,9 @@ impl Session {
+                         }
+                         if ae {
+                             settled = true;
++                            ae_dir_streak = 0;
+                         } else {
+-                            since_exposure = AE_EVERY;
++                            since_exposure = ae_every;
+                         }
+                         telemetry_dirty = true;
+                     }
+@@ -1267,12 +1296,14 @@ impl Session {
+                                     .expose(exposure.lines, exposure.gain)
+                                     .map_err(failed)?;
+                                 since_exposure = 0;
++                                ae_dir_streak = 0;
+                             }
+                             if self.manual_exposure_us.is_some() && self.manual_gain.is_some() {
+                                 settled = true;
+                             }
+                         } else {
+-                            since_exposure = AE_EVERY;
++                            since_exposure = ae_every;
++                            ae_dir_streak = 0;
+                         }
+                         telemetry_dirty = true;
+                     }
+@@ -1499,11 +1530,13 @@ impl Session {
+             last_demand =
+                 isp::unmet_demand(&stats, rendering.wb, exposure.digital, self.ev, spot_luma);
+             let full_manual = self.manual_exposure_us.is_some() && self.manual_gain.is_some();
++            let mut ae_large_jump = false;
+             if self.ae_lock || full_manual {
+                 settled = true;
++                ae_dir_streak = 0;
+             } else {
+                 since_exposure += 1;
+-                if since_exposure >= AE_EVERY {
++                if since_exposure >= ae_every {
+                     match isp::meter_with_ev(&stats, exposure, &device.camera, self.ev, spot_luma) {
+                         Some(auto_next) => {
+                             let next = if self.manual_exposure_us.is_some()
+@@ -1519,17 +1552,48 @@ impl Session {
+                                 auto_next
+                             };
+                             if exposure_changed(exposure, next) {
+-                                exposure = next;
+-                                device
+-                                    .expose(exposure.lines, exposure.gain)
+-                                    .map_err(failed)?;
+-                                since_exposure = 0;
+-                                settled = false;
++                                let ev_ratio = exposure_ratio(exposure, next);
++                                let small_locked_nudge =
++                                    settled && (0.87..=1.15).contains(&ev_ratio);
++                                let apply = if small_locked_nudge {
++                                    if ev_ratio > 1.0 {
++                                        ae_dir_streak = if ae_dir_streak > 0 {
++                                            ae_dir_streak.saturating_add(1)
++                                        } else {
++                                            1
++                                        };
++                                    } else {
++                                        ae_dir_streak = if ae_dir_streak < 0 {
++                                            ae_dir_streak.saturating_sub(1)
++                                        } else {
++                                            -1
++                                        };
++                                    }
++                                    ae_dir_streak.abs() >= 2
++                                } else {
++                                    true
++                                };
++                                if apply {
++                                    ae_large_jump = !(0.82..=1.22).contains(&ev_ratio);
++                                    exposure = next;
++                                    device
++                                        .expose(exposure.lines, exposure.gain)
++                                        .map_err(failed)?;
++                                    since_exposure = 0;
++                                    ae_dir_streak = 0;
++                                    settled = false;
++                                } else {
++                                    since_exposure = 0;
++                                }
+                             } else {
+                                 settled = true;
++                                ae_dir_streak = 0;
+                             }
+                         }
+-                        None => settled = true,
++                        None => {
++                            settled = true;
++                            ae_dir_streak = 0;
++                        }
+                     }
+                 }
+             }
+@@ -1543,18 +1607,30 @@ impl Session {
+             isp::update_preview_ltm(&stats, &mut rendering, exposure.gain, exposure.digital);
+             let iso = (exposure.gain * exposure.digital).max(1.0);
+             if let Some(active) = &mut sweep {
+-                if !settled && active.held < SWEEP_HOLD {
++                if !settled && active.is_coarse() && !active.started && active.held < SWEEP_HOLD {
+                     active.held += 1;
+-                } else if since_exposure == 0 && active.wait == 0 && active.ae_defers < 2 {
+-                    // Exposure just stepped on this frame; skip 1 frame so the
++                } else if ae_large_jump && active.wait == 0 && active.ae_defers < 2 {
++                    // Large exposure jump on this frame; skip 1 frame so the
+                     // brightness transition does not bias the focus score.
+                     active.ae_defers += 1;
+                 } else {
+                     active.ae_defers = 0;
+-                    if step_sweep(active, bgra, pw, ph, iso, &device, &mut focus).map_err(failed)? {
++                    if step_sweep(
++                        active,
++                        bgra,
++                        pw,
++                        ph,
++                        iso,
++                        af_extra_wait,
++                        &device,
++                        &mut focus,
++                    )
++                    .map_err(failed)?
++                    {
+                         sweep = None;
+                         caf_last_sweep = Instant::now();
+                         caf_baseline = None;
++                        caf_post_sweep_wait = post_sweep_settle;
+                         caf_trigger_streak = 0;
+                         caf_needs_refocus = false;
+                         telemetry_dirty = true;
+@@ -1562,62 +1638,87 @@ impl Session {
+                 }
+             } else if matches!(self.focus_mode, FocusMode::Auto | FocusMode::Continuous)
+                 && !self.af_lock
+-                && settled
+                 && shots.is_empty()
+-                && sequence.is_multiple_of(CAF_CHECK_EVERY)
+                 && let Some(lens) = &camera.lens
+             {
+-                let sharp = isp::focus_score(bgra, pw, ph, af_target.0, af_target.1, iso);
+-                let luma = stats.mean;
+-                let sig = stats.scene_signature();
+-                match &caf_baseline {
+-                    None => {
+-                        caf_baseline = Some((sharp, luma, sig));
+-                        caf_trigger_streak = 0;
+-                        caf_needs_refocus = false;
+-                    }
+-                    Some((base_sharp, base_luma, base_sig)) => {
+-                        let sig_diff = base_sig
+-                            .as_ref()
+-                            .zip(sig.as_ref())
+-                            .map_or(0.0, |(a, b)| isp::signature_diff(a, b));
+-                        let tap_held = self.focus_mode == FocusMode::Auto && af_tap_at.is_some();
+-                        let tap_grace = af_tap_at.is_some_and(|t| t.elapsed() < CAF_TAP_HOLD);
+-                        let (sig_thresh, sharp_drop) = if tap_held {
+-                            (0.22, 0.55)
+-                        } else if self.focus_mode == FocusMode::Continuous {
+-                            (0.12, 0.72)
+-                        } else {
+-                            (0.15, 0.68)
+-                        };
+-                        let sharp_changed =
+-                            sharp < base_sharp * sharp_drop || sharp > base_sharp * 1.55;
+-                        let luma_changed = (luma - base_luma).abs() > base_luma.max(0.025) * 0.28;
+-                        let scene_changed = sig_diff >= sig_thresh || sharp_changed || luma_changed;
+-                        if scene_changed && !tap_grace {
+-                            caf_trigger_streak += 1;
+-                            caf_needs_refocus = sharp < base_sharp * 0.65 || sig_diff >= 0.22;
+-                        } else {
++                if caf_post_sweep_wait > 0 {
++                    // Let the final parabolic focus move physically settle and
++                    // pass through the V4L2 pipeline before sampling baseline.
++                    caf_post_sweep_wait -= 1;
++                } else if caf_baseline.is_none() || sequence.is_multiple_of(CAF_CHECK_EVERY) {
++                    let sharp = isp::focus_score(bgra, pw, ph, af_target.0, af_target.1, iso);
++                    let luma = stats.mean;
++                    let sig = stats.scene_signature();
++                    match &mut caf_baseline {
++                        None => {
++                            caf_baseline = Some((sharp, luma, sig));
+                             caf_trigger_streak = 0;
+                             caf_needs_refocus = false;
+                         }
+-                        let cooldown = if self.focus_mode == FocusMode::Continuous {
+-                            CAF_COOLDOWN_CONTINUOUS
+-                        } else {
+-                            CAF_COOLDOWN_AUTO
+-                        };
+-                        if caf_trigger_streak >= 2 && caf_last_sweep.elapsed() >= cooldown {
+-                            // Once a tapped scene moves away, resume center tracking.
+-                            if tap_held {
+-                                af_target = (0.5, 0.5);
+-                                af_tap_at = None;
++                        Some((base_sharp, base_luma, base_sig)) => {
++                            let sig_diff = base_sig
++                                .as_ref()
++                                .zip(sig.as_ref())
++                                .map_or(0.0, |(a, b)| isp::signature_diff(a, b));
++                            let tap_held =
++                                self.focus_mode == FocusMode::Auto && af_tap_at.is_some();
++                            let tap_grace =
++                                af_tap_at.is_some_and(|t| t.elapsed() < CAF_TAP_HOLD);
++                            let (sig_thresh, sharp_drop) = if tap_held {
++                                (0.24, 0.55)
++                            } else if self.focus_mode == FocusMode::Continuous {
++                                (0.14, 0.72)
++                            } else {
++                                (0.16, 0.68)
++                            };
++                            // Only a sharpness DROP indicates lost focus; ignore
++                            // transient drops while AE is mid-transition, while
++                            // mean-normalized `sig_diff` always tracks motion.
++                            let ae_transitioning = !settled && since_exposure < ae_every;
++                            let sharp_dropped =
++                                !ae_transitioning && sharp < *base_sharp * sharp_drop;
++                            let luma_changed = settled
++                                && (luma - *base_luma).abs() > base_luma.max(0.025) * 0.30;
++                            let scene_changed =
++                                sig_diff >= sig_thresh || sharp_dropped || luma_changed;
++                            let big_pan = !tap_held && sig_diff >= 0.24;
++                            if scene_changed && !tap_grace {
++                                caf_trigger_streak += 1;
++                                caf_needs_refocus =
++                                    sharp_dropped || sig_diff >= 0.22;
++                            } else {
++                                caf_trigger_streak = 0;
++                                caf_needs_refocus = false;
++                                if sharp > *base_sharp * 1.05 {
++                                    *base_sharp = *base_sharp * 0.75 + sharp * 0.25;
++                                }
++                            }
++                            let cooldown = if self.focus_mode == FocusMode::Continuous {
++                                CAF_COOLDOWN_CONTINUOUS
++                            } else {
++                                CAF_COOLDOWN_AUTO
++                            };
++                            let trigger_needed = if big_pan { 2 } else { 3 };
++                            if caf_trigger_streak >= trigger_needed
++                                && caf_last_sweep.elapsed() >= cooldown
++                            {
++                                // Once a tapped scene moves away, resume center tracking.
++                                if tap_held {
++                                    af_target = (0.5, 0.5);
++                                    af_tap_at = None;
++                                }
++                                sweep = Some(Sweep::hill_climb(
++                                    af_target.0,
++                                    af_target.1,
++                                    focus,
++                                    lens,
++                                ));
++                                caf_baseline = None;
++                                caf_trigger_streak = 0;
++                                caf_needs_refocus = false;
++                                caf_last_sweep = Instant::now();
++                                telemetry_dirty = true;
+                             }
+-                            sweep = Some(Sweep::hill_climb(af_target.0, af_target.1, focus, lens));
+-                            caf_baseline = None;
+-                            caf_trigger_streak = 0;
+-                            caf_needs_refocus = false;
+-                            caf_last_sweep = Instant::now();
+-                            telemetry_dirty = true;
+                         }
+                     }
+                 }
+@@ -1913,6 +2014,7 @@ fn step_sweep(
+     width: usize,
+     height: usize,
+     iso: f32,
++    extra_wait: usize,
+     device: &Device,
+     focus: &mut u32,
+ ) -> std::io::Result<bool> {
+@@ -1930,8 +2032,10 @@ fn step_sweep(
+             if pos != *focus {
+                 device.focus(pos)?;
+                 *focus = pos;
++                sweep.wait = wait + extra_wait;
++            } else {
++                sweep.wait = wait;
+             }
+-            sweep.wait = wait;
+             Ok(false)
+         }
+         AfAction::Done(best) => {
+@@ -2265,4 +2369,30 @@ mod burst_tests {
+             "flat-blur fallback expected ~{far_peak}, got {found_far}"
+         );
+     }
++
++    #[test]
++    fn smart_af_hill_probe_handles_gentle_slope_without_coarse_hunt() {
++        let lens = Lens {
++            entity: String::new(),
++            travel: 0..=1023,
++            start: 512,
++        };
++        // Peak very close to current position (512 -> 530): must lock directly
++        // via HillProbe/HillClimb without escalating to a full coarse sweep.
++        let peak = 530.0f32;
++        let nearby = |pos: u32| -> f32 {
++            let d = (pos as f32 - peak) / 90.0;
++            10.0 + 60.0 * (-0.5 * d * d).exp()
++        };
++        let (found, frames) =
++            simulate_af(Sweep::hill_climb(0.5, 0.5, 512, &lens), 512, nearby);
++        assert!(
++            found.abs_diff(peak as u32) <= 15,
++            "nearby hill-probe expected ~{peak}, got {found} in {frames} frames"
++        );
++        assert!(
++            frames <= 18,
++            "nearby hill-probe should not escalate to coarse sweep, took {frames} frames"
++        );
++    }
+ }
+-- 
+2.98.0
+

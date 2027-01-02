@@ -1,0 +1,71 @@
+From 62bf11942353a3f1fe6f9fcc0d78d6b623fd56fd Mon Sep 17 00:00:00 2001
+From: Antigravity <antigravity@local>
+Date: Sat, 2 Jan 2027 15:10:17 +0800
+Subject: [PATCH] media: i2c: lc898123f40: use Movie pan-follow mode and
+ disable uncalibrated shift OIS
+
+In STILL mode (0x03) with 0xF01C shift OIS enabled without live CamX
+focus-distance and accelerometer offset updates, LC898123F40 fights
+intentional pans, hits mechanical stops, and kicks the lens in the
+opposite direction during movement or tilting.
+
+Keep 0xF01C shift OIS explicitly disabled (0) and switch 0xF013 to
+LC898123F40_MODE_MOVIE (0x02) so pure closed-loop 2-axis angular gyro
+OIS stabilizes hand shake smoothly without reverse-direction snaps.
+---
+ drivers/media/i2c/lc898123f40.c | 22 +++++++++++++++-------
+ 1 file changed, 15 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/media/i2c/lc898123f40.c b/drivers/media/i2c/lc898123f40.c
+index 2fbdb4f..50d7d0c 100644
+--- a/drivers/media/i2c/lc898123f40.c
++++ b/drivers/media/i2c/lc898123f40.c
+@@ -90,8 +90,16 @@ static int lc898123f40_set_ois(struct lc898123f40 *ois, bool enable)
+ 		return ret;
+ 
+ 	if (enable) {
+-		ret = cci_write(ois->regmap, LC898123F40_REG_OIS_MODE,
+-				LC898123F40_MODE_STILL, NULL);
++		/*
++		 * Keep translation/shift OIS disabled: 0xF01C requires live
++		 * focus-distance and accelerometer offset updates from CamX,
++		 * and kicks the lens in the wrong direction during tilts or
++		 * pans when left uncalibrated. Use Movie mode (0x02) so pan
++		 * following tracks hand movement smoothly instead of STILL
++		 * mode hitting mechanical stops and snapping back.
++		 */
++		ret = cci_write(ois->regmap, LC898123F40_REG_SHIFT_ENABLE,
++				0, NULL);
+ 		if (ret)
+ 			return ret;
+ 
+@@ -99,21 +107,21 @@ static int lc898123f40_set_ois(struct lc898123f40 *ois, bool enable)
+ 		if (ret)
+ 			return ret;
+ 
+-		ret = cci_write(ois->regmap, LC898123F40_REG_OIS_ENABLE,
+-				1, NULL);
++		ret = cci_write(ois->regmap, LC898123F40_REG_OIS_MODE,
++				LC898123F40_MODE_MOVIE, NULL);
+ 		if (ret)
+ 			return ret;
+ 
+-		usleep_range(10000, 12000);
+-
+ 		ret = lc898123f40_wait_idle(ois, false);
+ 		if (ret)
+ 			return ret;
+ 
+-		ret = cci_write(ois->regmap, LC898123F40_REG_SHIFT_ENABLE,
++		ret = cci_write(ois->regmap, LC898123F40_REG_OIS_ENABLE,
+ 				1, NULL);
+ 		if (ret)
+ 			return ret;
++
++		usleep_range(10000, 12000);
+ 	} else {
+ 		ret = cci_write(ois->regmap, LC898123F40_REG_OIS_ENABLE,
+ 				0, NULL);
+-- 
+2.98.0
+
