@@ -1,0 +1,64 @@
+From 1796e4ee191cd43d169fc1ff69a47e3c1fb4ddcc Mon Sep 17 00:00:00 2001
+From: Antigravity <antigravity@local>
+Date: Sat, 2 Jan 2027 15:54:24 +0800
+Subject: [PATCH] media: i2c: lc898123f40: use STILL mode for anti-jello
+ damping and disable shift OIS
+
+Keep LC898123F40_REG_OIS_MODE (0xF013) in STILL mode (0x03, tunable via
+ois_mode module param) for tight high-frequency angular gyro damping that
+suppresses rolling-shutter jello without EIS, while explicitly writing 0
+to LC898123F40_REG_SHIFT_ENABLE (0xF01C) after OIS_ENABLE so uncalibrated
+translation/shift OIS cannot kick the lens in the opposite direction.
+---
+ drivers/media/i2c/lc898123f40.c | 20 ++++++++++++++++++--
+ 1 file changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/media/i2c/lc898123f40.c b/drivers/media/i2c/lc898123f40.c
+index 2fbdb4f..f7497d2 100644
+--- a/drivers/media/i2c/lc898123f40.c
++++ b/drivers/media/i2c/lc898123f40.c
+@@ -36,6 +36,11 @@
+ #define LC898123F40_POLL_RETRIES	200
+ #define LC898123F40_BOOT_GRACE_RETRIES	25
+ 
++static unsigned int ois_mode = LC898123F40_MODE_STILL;
++module_param(ois_mode, uint, 0644);
++MODULE_PARM_DESC(ois_mode,
++		 "LC898123F40 0xF013 OIS mode (2=movie, 3=still; default: 3)");
++
+ static const char *const lc898123f40_supply_names[] = {
+ 	"vaf",
+ 	"vdd",
+@@ -90,8 +95,19 @@ static int lc898123f40_set_ois(struct lc898123f40 *ois, bool enable)
+ 		return ret;
+ 
+ 	if (enable) {
++		u32 mode = (ois_mode == LC898123F40_MODE_MOVIE) ?
++			   LC898123F40_MODE_MOVIE : LC898123F40_MODE_STILL;
++
++		/*
++		 * Use STILL mode (0x03) by default for tight high-frequency
++		 * angular gyro damping (prevents rolling-shutter jello without
++		 * EIS), while explicitly keeping 0xF01C shift OIS disabled (0)
++		 * because translation shift OIS requires live CamX focus-distance
++		 * and accelerometer offset feeds and otherwise kicks the lens
++		 * in the opposite direction during tilts or pans.
++		 */
+ 		ret = cci_write(ois->regmap, LC898123F40_REG_OIS_MODE,
+-				LC898123F40_MODE_STILL, NULL);
++				mode, NULL);
+ 		if (ret)
+ 			return ret;
+ 
+@@ -111,7 +127,7 @@ static int lc898123f40_set_ois(struct lc898123f40 *ois, bool enable)
+ 			return ret;
+ 
+ 		ret = cci_write(ois->regmap, LC898123F40_REG_SHIFT_ENABLE,
+-				1, NULL);
++				0, NULL);
+ 		if (ret)
+ 			return ret;
+ 	} else {
+-- 
+2.98.0
+

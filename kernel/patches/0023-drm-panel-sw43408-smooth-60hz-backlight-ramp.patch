@@ -1,0 +1,171 @@
+From eb456a652ac82a7d94138f8c01ad2eabbc0801ed Mon Sep 17 00:00:00 2001
+From: Antigravity <antigravity@local>
+Date: Sat, 2 Jan 2027 15:54:24 +0800
+Subject: [PATCH] drm/panel: lg-sw43408: add smooth 60 Hz backlight ramping and
+ linear scale
+
+Userspace brightness slider drags and auto-brightness updates previously
+snapped the SW43408 10-bit DBV register in a single frame, producing
+visible brightness steps. Add a 16 ms (60 Hz) ease-out delayed-work ramp
+that glides smoothly between brightness targets (with instant snap to 0
+on blank/disable) and advertise BACKLIGHT_SCALE_LINEAR.
+---
+ drivers/gpu/drm/panel/panel-lg-sw43408.c | 78 +++++++++++++++++++++++-
+ 1 file changed, 75 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-lg-sw43408.c b/drivers/gpu/drm/panel/panel-lg-sw43408.c
+index b00fbea..409272f 100644
+--- a/drivers/gpu/drm/panel/panel-lg-sw43408.c
++++ b/drivers/gpu/drm/panel/panel-lg-sw43408.c
+@@ -26,6 +26,7 @@
+ 
+ #define SW43408_DCS_ALL_PIXELS_OFF	0x22
+ #define SW43408_UNMUTE_DELAY_MS_DEFAULT	250
++#define SW43408_BL_RAMP_PERIOD_MS	16
+ 
+ static unsigned int unmute_delay_ms = SW43408_UNMUTE_DELAY_MS_DEFAULT;
+ module_param(unmute_delay_ms, uint, 0644);
+@@ -61,6 +62,9 @@ struct sw43408_panel {
+ 
+ 	struct mutex bl_lock;
+ 	struct delayed_work bl_unmute_work;
++	struct delayed_work bl_ramp_work;
++	u16 bl_cur;
++	u16 bl_target;
+ 	bool enabled;
+ 	bool bl_muted;
+ 	bool first_prepare;
+@@ -71,6 +75,47 @@ static inline struct sw43408_panel *to_panel_info(struct drm_panel *panel)
+ 	return container_of(panel, struct sw43408_panel, base);
+ }
+ 
++static u16 sw43408_bl_ramp_step(u16 cur, u16 target)
++{
++	s32 diff = (s32)target - (s32)cur;
++	s32 step;
++
++	if (diff == 0 || target == 0)
++		return target;
++
++	/* Smooth 60 Hz ease-out (~25% of remaining delta per 16 ms frame) */
++	step = diff / 4;
++	if (step == 0)
++		step = (diff > 0) ? 1 : -1;
++
++	return (u16)((s32)cur + step);
++}
++
++static void sw43408_bl_ramp_work(struct work_struct *work)
++{
++	struct sw43408_panel *ctx =
++		container_of(work, struct sw43408_panel, bl_ramp_work.work);
++	bool reschedule = false;
++	u16 next;
++
++	mutex_lock(&ctx->bl_lock);
++	if (!ctx->base.prepared || !ctx->enabled || ctx->bl_muted) {
++		mutex_unlock(&ctx->bl_lock);
++		return;
++	}
++	if (ctx->bl_cur != ctx->bl_target) {
++		next = sw43408_bl_ramp_step(ctx->bl_cur, ctx->bl_target);
++		if (mipi_dsi_dcs_set_display_brightness_large(ctx->link, next) == 0)
++			ctx->bl_cur = next;
++		reschedule = (ctx->bl_cur != ctx->bl_target);
++	}
++	mutex_unlock(&ctx->bl_lock);
++
++	if (reschedule)
++		schedule_delayed_work(&ctx->bl_ramp_work,
++				      msecs_to_jiffies(SW43408_BL_RAMP_PERIOD_MS));
++}
++
+ static void sw43408_bl_unmute_work(struct work_struct *work)
+ {
+ 	struct sw43408_panel *ctx =
+@@ -107,6 +152,7 @@ static void sw43408_cancel_bl_work(void *data)
+ 	struct sw43408_panel *ctx = data;
+ 
+ 	cancel_delayed_work_sync(&ctx->bl_unmute_work);
++	cancel_delayed_work_sync(&ctx->bl_ramp_work);
+ }
+ 
+ static int sw43408_disable(struct drm_panel *panel)
+@@ -117,9 +163,11 @@ static int sw43408_disable(struct drm_panel *panel)
+ 	mutex_lock(&sw43408->bl_lock);
+ 	sw43408->enabled = false;
+ 	sw43408->bl_muted = true;
++	sw43408->bl_cur = 0;
+ 	mutex_unlock(&sw43408->bl_lock);
+ 
+ 	cancel_delayed_work_sync(&sw43408->bl_unmute_work);
++	cancel_delayed_work_sync(&sw43408->bl_ramp_work);
+ 
+ 	mipi_dsi_dcs_write_seq_multi(&ctx, SW43408_DCS_ALL_PIXELS_OFF);
+ 	if (!ctx.accum_err)
+@@ -283,6 +331,7 @@ static int sw43408_enable(struct drm_panel *panel)
+ 	mutex_lock(&sw43408->bl_lock);
+ 	sw43408->enabled = true;
+ 	sw43408->bl_muted = true;
++	sw43408->bl_cur = 0;
+ 	mutex_unlock(&sw43408->bl_lock);
+ 
+ 	/*
+@@ -434,14 +483,35 @@ static int sw43408_backlight_update_status(struct backlight_device *bl)
+ {
+ 	struct sw43408_panel *ctx = bl_get_data(bl);
+ 	u16 brightness = backlight_get_brightness(bl);
++	bool schedule_ramp = false;
+ 	int ret = 0;
+ 
+ 	mutex_lock(&ctx->bl_lock);
+-	if (ctx->base.prepared && !ctx->bl_muted)
+-		ret = mipi_dsi_dcs_set_display_brightness_large(ctx->link,
+-								brightness);
++	ctx->bl_target = brightness;
++	if (ctx->base.prepared && ctx->enabled && !ctx->bl_muted) {
++		if (brightness == 0 || ctx->bl_cur == brightness) {
++			ret = mipi_dsi_dcs_set_display_brightness_large(ctx->link,
++									brightness);
++			if (!ret)
++				ctx->bl_cur = brightness;
++		} else {
++			u16 next = sw43408_bl_ramp_step(ctx->bl_cur, brightness);
++
++			ret = mipi_dsi_dcs_set_display_brightness_large(ctx->link,
++									next);
++			if (!ret)
++				ctx->bl_cur = next;
++			schedule_ramp = (ctx->bl_cur != ctx->bl_target);
++		}
++	}
+ 	mutex_unlock(&ctx->bl_lock);
+ 
++	if (schedule_ramp)
++		mod_delayed_work(system_wq, &ctx->bl_ramp_work,
++				 msecs_to_jiffies(SW43408_BL_RAMP_PERIOD_MS));
++	else
++		cancel_delayed_work(&ctx->bl_ramp_work);
++
+ 	return ret;
+ }
+ 
+@@ -454,6 +524,7 @@ static int sw43408_backlight_init(struct sw43408_panel *ctx)
+ 	struct device *dev = &ctx->link->dev;
+ 	const struct backlight_properties props = {
+ 		.type = BACKLIGHT_PLATFORM,
++		.scale = BACKLIGHT_SCALE_LINEAR,
+ 		.brightness = 255,
+ 		/* Unlock full 10-bit HBM brightness (1023) for HDR peak luminance */
+ 		.max_brightness = 1023,
+@@ -539,6 +610,7 @@ static int sw43408_probe(struct mipi_dsi_device *dsi)
+ 	ctx->link = dsi;
+ 	mutex_init(&ctx->bl_lock);
+ 	INIT_DELAYED_WORK(&ctx->bl_unmute_work, sw43408_bl_unmute_work);
++	INIT_DELAYED_WORK(&ctx->bl_ramp_work, sw43408_bl_ramp_work);
+ 	ctx->bl_muted = true;
+ 	ctx->first_prepare = true;
+ 	mipi_dsi_set_drvdata(dsi, ctx);
+-- 
+2.98.0
+
