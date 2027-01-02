@@ -62,7 +62,7 @@ fn main() {
                 ..Default::default()
             };
 
-            let open = cx.open_window(options, |window, cx| {
+            let open = cx.open_window(options, move |window, cx| {
                 cx.new(|cx| PixelManagerView::new(initial_tab, window, cx))
             });
             cx.spawn(async move |cx| {
