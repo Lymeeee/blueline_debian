@@ -179,6 +179,7 @@ fn run_daemon() -> i32 {
     }
 
     let running_arc = Arc::new(AtomicBool::new(true));
+    torch_haptic::init_haptics();
     power::spawn_charge_guard(Arc::clone(&running_arc));
 
     let ctx = Arc::new(DaemonCtx {
