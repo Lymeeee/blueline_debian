@@ -1,0 +1,345 @@
+From 9059c77a2f67c23803699ff27fb08d0c488d2d3d Mon Sep 17 00:00:00 2001
+From: dev <dev@local>
+Date: Sat, 2 Jan 2027 19:35:19 +0800
+Subject: [PATCH] nfc: nxp-nci: add ISO14443-A Listen-Mode card emulation sysfs
+ interface
+
+Expose /sys/class/nfc/nfcX/card_emulation on NXP NCI controllers (such as
+Pixel 3's PN557) so userland can configure LA_NFCID1 (4/7/10-byte UID),
+LA_SEL_INFO (SAK, falling back to ISO-DEP 0x20 if restricted by NFCC),
+LA_BIT_FRAME_SDD / LA_PLATFORM_CONFIG, set DH Listen-A routing, and start
+or stop NCI_NFC_A_PASSIVE_LISTEN_MODE cleanly while nfc0 is up.
+
+Also handle RF_SET_LISTEN_MODE_ROUTING_RSP in nci_rsp.c and Listen-Mode
+ISO-DEP activation params in nci_ntf.c.
+---
+ drivers/nfc/nxp-nci/core.c    | 234 ++++++++++++++++++++++++++++++++++
+ drivers/nfc/nxp-nci/nxp-nci.h |   6 +
+ net/nfc/nci/ntf.c             |   5 +
+ net/nfc/nci/rsp.c             |   4 +
+ 4 files changed, 249 insertions(+)
+
+diff --git a/drivers/nfc/nxp-nci/core.c b/drivers/nfc/nxp-nci/core.c
+index 448e5a4..bb04ea0 100644
+--- a/drivers/nfc/nxp-nci/core.c
++++ b/drivers/nfc/nxp-nci/core.c
+@@ -13,6 +13,7 @@
+ #include <linux/delay.h>
+ #include <linux/module.h>
+ #include <linux/nfc.h>
++#include <linux/string.h>
+ 
+ #include <net/nfc/nci_core.h>
+ 
+@@ -31,6 +32,233 @@
+ #define NXP_NCI_RF_PLL_UNLOCKED_NTF nci_opcode_pack(NCI_GID_RF_MGMT, 0x21)
+ #define NXP_NCI_RF_TXLDO_ERROR_NTF nci_opcode_pack(NCI_GID_RF_MGMT, 0x23)
+ 
++#define NCI_OP_RF_SET_LISTEN_MODE_ROUTING_CMD nci_opcode_pack(NCI_GID_RF_MGMT, 0x01)
++#define NCI_LA_BIT_FRAME_SDD		0x30
++#define NCI_LA_PLATFORM_CONFIG		0x31
++#define NCI_LA_NFCID1			0x33
++
++static int nxp_parse_hex_bytes(const char *s, u8 *out, size_t max_len)
++{
++	size_t n = 0;
++	int hi = -1;
++
++	for (; *s; s++) {
++		int v;
++
++		if (*s == ':' || *s == '-' || *s == ' ')
++			continue;
++		if (*s >= '0' && *s <= '9')
++			v = *s - '0';
++		else if (*s >= 'a' && *s <= 'f')
++			v = *s - 'a' + 10;
++		else if (*s >= 'A' && *s <= 'F')
++			v = *s - 'A' + 10;
++		else
++			return -EINVAL;
++
++		if (hi < 0) {
++			hi = v;
++		} else {
++			if (n >= max_len)
++				return -EINVAL;
++			out[n++] = (u8)((hi << 4) | v);
++			hi = -1;
++		}
++	}
++	if (hi >= 0)
++		return -EINVAL;
++	return (int)n;
++}
++
++static int nxp_nci_ce_stop_locked(struct nxp_nci_info *info)
++{
++	struct nci_dev *ndev = info->ndev;
++	struct nci_rf_deactivate_cmd deact = {
++		.type = NCI_DEACTIVATE_TYPE_IDLE_MODE,
++	};
++	int r = 0;
++
++	if (test_bit(NCI_UP, &ndev->flags) &&
++	    atomic_read(&ndev->state) != NCI_IDLE) {
++		r = nci_core_cmd(ndev, NCI_OP_RF_DEACTIVATE_CMD,
++				 sizeof(deact), (const u8 *)&deact);
++	}
++	info->ce_active = false;
++	return r;
++}
++
++static int nxp_nci_ce_start_locked(struct nxp_nci_info *info,
++				   const u8 *uid, u8 uid_len,
++				   u8 sak, u16 atqa)
++{
++	struct nci_dev *ndev = info->ndev;
++	static const u8 route_dh_a[] = {
++		0x00, /* More = 0 */
++		0x02, /* 2 entries */
++		/* Tech NFC-A -> DH (0x00) */
++		0x00, 0x03, 0x00, 0x01, 0x00,
++		/* Protocol ISO-DEP -> DH (0x00) */
++		0x01, 0x03, 0x00, 0x01, 0x04,
++	};
++	struct {
++		u8 num_disc_configs;
++		struct disc_config cfg[1];
++	} __packed disc = {
++		.num_disc_configs = 1,
++		.cfg = {
++			{
++				.rf_tech_and_mode = NCI_NFC_A_PASSIVE_LISTEN_MODE,
++				.frequency = 1,
++			},
++		},
++	};
++	u8 sdd = (atqa & 0x1f) ? (u8)(atqa & 0x1f) : 0x04;
++	u8 plat = (u8)((atqa >> 8) & 0x0f);
++	u8 eff_sak = sak;
++	int r;
++
++	if (!test_bit(NCI_UP, &ndev->flags))
++		return -ENETDOWN;
++
++	nxp_nci_ce_stop_locked(info);
++
++	/* Configure Listen-A anticollision parameters (non-fatal if NFCC fixes SDD/plat) */
++	(void)nci_set_config(ndev, NCI_LA_BIT_FRAME_SDD, 1, &sdd);
++	(void)nci_set_config(ndev, NCI_LA_PLATFORM_CONFIG, 1, &plat);
++
++	/* Try exact SAK first; fall back to ISO-DEP (0x20) if PN557 restricts LA_SEL_INFO */
++	r = nci_set_config(ndev, NCI_LA_SEL_INFO, 1, &eff_sak);
++	if (r) {
++		eff_sak = NCI_LA_SEL_INFO_ISO_DEP_MASK;
++		r = nci_set_config(ndev, NCI_LA_SEL_INFO, 1, &eff_sak);
++		if (r) {
++			nfc_err(&ndev->nfc_dev->dev,
++				"CE: LA_SEL_INFO config failed: %d\n", r);
++			return r;
++		}
++	}
++
++	r = nci_set_config(ndev, NCI_LA_NFCID1, uid_len, uid);
++	if (r) {
++		nfc_err(&ndev->nfc_dev->dev,
++			"CE: LA_NFCID1 config failed: %d\n", r);
++		return r;
++	}
++
++	r = nci_core_cmd(ndev, NCI_OP_RF_SET_LISTEN_MODE_ROUTING_CMD,
++			 sizeof(route_dh_a), route_dh_a);
++	if (r) {
++		nfc_err(&ndev->nfc_dev->dev,
++			"CE: RF_SET_LISTEN_MODE_ROUTING failed: %d\n", r);
++		return r;
++	}
++
++	r = nci_core_cmd(ndev, NCI_OP_RF_DISCOVER_CMD,
++			 sizeof(disc), (const u8 *)&disc);
++	if (r) {
++		nfc_err(&ndev->nfc_dev->dev,
++			"CE: RF_DISCOVER Listen-A failed: %d\n", r);
++		return r;
++	}
++
++	memcpy(info->ce_uid, uid, uid_len);
++	info->ce_uid_len = uid_len;
++	info->ce_sak = eff_sak;
++	info->ce_atqa = atqa;
++	info->ce_active = true;
++	nfc_info(&ndev->nfc_dev->dev,
++		 "CE: Listen-A active (%u-byte UID, SAK 0x%02x)\n",
++		 uid_len, eff_sak);
++	return 0;
++}
++
++static ssize_t card_emulation_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct nfc_dev *nfc_dev = to_nfc_dev(dev);
++	struct nci_dev *ndev = nfc_get_drvdata(nfc_dev);
++	struct nxp_nci_info *info = nci_get_drvdata(ndev);
++	ssize_t len;
++	int i;
++
++	mutex_lock(&ndev->req_lock);
++	if (!info->ce_active || !test_bit(NCI_UP, &ndev->flags)) {
++		mutex_unlock(&ndev->req_lock);
++		return sysfs_emit(buf, "off\n");
++	}
++	len = sysfs_emit(buf, "active uid=");
++	for (i = 0; i < info->ce_uid_len; i++) {
++		len += sysfs_emit_at(buf, len, "%s%02X",
++				     i ? ":" : "", info->ce_uid[i]);
++	}
++	len += sysfs_emit_at(buf, len, " sak=%02X atqa=%04X\n",
++			     info->ce_sak, info->ce_atqa);
++	mutex_unlock(&ndev->req_lock);
++	return len;
++}
++
++static ssize_t card_emulation_store(struct device *dev,
++				    struct device_attribute *attr,
++				    const char *buf, size_t count)
++{
++	struct nfc_dev *nfc_dev = to_nfc_dev(dev);
++	struct nci_dev *ndev = nfc_get_drvdata(nfc_dev);
++	struct nxp_nci_info *info = nci_get_drvdata(ndev);
++	char kbuf[96];
++	char *p, *tok_uid, *tok_sak, *tok_atqa;
++	u8 uid[NFC_NFCID1_MAXSIZE];
++	int uid_len;
++	unsigned int sak = NCI_LA_SEL_INFO_ISO_DEP_MASK;
++	unsigned int atqa = 0x0004;
++	int r;
++
++	if (count == 0 || count >= sizeof(kbuf))
++		return -EINVAL;
++	memcpy(kbuf, buf, count);
++	kbuf[count] = '\0';
++	p = strim(kbuf);
++
++	if (!strcmp(p, "off") || !strcmp(p, "0")) {
++		mutex_lock(&ndev->req_lock);
++		r = nxp_nci_ce_stop_locked(info);
++		mutex_unlock(&ndev->req_lock);
++		return r ? r : count;
++	}
++
++	tok_uid = strsep(&p, " \t");
++	tok_sak = p ? strsep(&p, " \t") : NULL;
++	tok_atqa = p ? strsep(&p, " \t") : NULL;
++
++	if (!tok_uid || !*tok_uid)
++		return -EINVAL;
++
++	uid_len = nxp_parse_hex_bytes(tok_uid, uid, sizeof(uid));
++	if (uid_len != 4 && uid_len != 7 && uid_len != 10)
++		return -EINVAL;
++
++	if (uid_len == 7)
++		atqa = 0x0044;
++	else if (uid_len == 10)
++		atqa = 0x0084;
++
++	if (tok_sak && *tok_sak) {
++		if (kstrtouint(tok_sak, 16, &sak) || sak > 0xff)
++			return -EINVAL;
++	}
++	if (tok_atqa && *tok_atqa) {
++		if (kstrtouint(tok_atqa, 16, &atqa) || atqa > 0xffff)
++			return -EINVAL;
++	}
++
++	mutex_lock(&ndev->req_lock);
++	r = nxp_nci_ce_start_locked(info, uid, (u8)uid_len,
++				    (u8)sak, (u16)atqa);
++	mutex_unlock(&ndev->req_lock);
++	return r ? r : count;
++}
++
++static DEVICE_ATTR_RW(card_emulation);
++
+ static int nxp_nci_open(struct nci_dev *ndev)
+ {
+ 	struct nxp_nci_info *info = nci_get_drvdata(ndev);
+@@ -64,6 +292,7 @@ static int nxp_nci_close(struct nci_dev *ndev)
+ 		r = info->phy_ops->set_mode(info->phy_id, NXP_NCI_MODE_COLD);
+ 
+ 	info->mode = NXP_NCI_MODE_COLD;
++	info->ce_active = false;
+ 
+ 	mutex_unlock(&info->info_lock);
+ 	return r;
+@@ -173,6 +402,10 @@ int nxp_nci_probe(void *phy_id, struct device *pdev,
+ 		return r;
+ 	}
+ 
++	if (device_create_file(&info->ndev->nfc_dev->dev,
++			       &dev_attr_card_emulation))
++		dev_warn(pdev, "Failed to create card_emulation sysfs attr\n");
++
+ 	*ndev = info->ndev;
+ 	return r;
+ }
+@@ -191,6 +424,7 @@ void nxp_nci_remove(struct nci_dev *ndev)
+ 	if (info->phy_ops->set_mode)
+ 		info->phy_ops->set_mode(info->phy_id, NXP_NCI_MODE_COLD);
+ 
++	device_remove_file(&ndev->nfc_dev->dev, &dev_attr_card_emulation);
+ 	nci_unregister_device(ndev);
+ 	nci_free_device(ndev);
+ 
+diff --git a/drivers/nfc/nxp-nci/nxp-nci.h b/drivers/nfc/nxp-nci/nxp-nci.h
+index ae3fb27..530f8a8 100644
+--- a/drivers/nfc/nxp-nci/nxp-nci.h
++++ b/drivers/nfc/nxp-nci/nxp-nci.h
+@@ -62,6 +62,12 @@ struct nxp_nci_info {
+ 	struct mutex info_lock;
+ 
+ 	struct nxp_nci_fw_info fw_info;
++
++	bool ce_active;
++	u8 ce_uid[NFC_NFCID1_MAXSIZE];
++	u8 ce_uid_len;
++	u8 ce_sak;
++	u16 ce_atqa;
+ };
+ 
+ int nxp_nci_fw_download(struct nci_dev *ndev, const char *firmware_name);
+diff --git a/net/nfc/nci/ntf.c b/net/nfc/nci/ntf.c
+index f5c9a8a..6344386 100644
+--- a/net/nfc/nci/ntf.c
++++ b/net/nfc/nci/ntf.c
+@@ -559,6 +559,11 @@ static int nci_extract_activation_params_iso_dep(struct nci_dev *ndev,
+ 		}
+ 		break;
+ 
++	case NCI_NFC_A_PASSIVE_LISTEN_MODE:
++	case NCI_NFC_B_PASSIVE_LISTEN_MODE:
++		/* Listen mode ISO-DEP activation (card emulation) */
++		break;
++
+ 	default:
+ 		pr_err("unsupported activation_rf_tech_and_mode 0x%x\n",
+ 		       ntf->activation_rf_tech_and_mode);
+diff --git a/net/nfc/nci/rsp.c b/net/nfc/nci/rsp.c
+index b0ab4f5..c61a240 100644
+--- a/net/nfc/nci/rsp.c
++++ b/net/nfc/nci/rsp.c
+@@ -428,6 +428,10 @@ void nci_rsp_packet(struct nci_dev *ndev, struct sk_buff *skb)
+ 		nci_rf_disc_map_rsp_packet(ndev, skb);
+ 		break;
+ 
++	case nci_opcode_pack(NCI_GID_RF_MGMT, 0x01): /* RF_SET_LISTEN_MODE_ROUTING_RSP */
++		nci_req_complete(ndev, skb->len ? skb->data[0] : NCI_STATUS_FAILED);
++		break;
++
+ 	case NCI_OP_RF_DISCOVER_RSP:
+ 		nci_rf_disc_rsp_packet(ndev, skb);
+ 		break;
+-- 
+2.98.0
+

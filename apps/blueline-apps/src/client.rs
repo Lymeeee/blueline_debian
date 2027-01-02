@@ -19,6 +19,22 @@ pub enum Request {
     SetGnss { enabled: bool },
     SetNfc { enabled: bool },
     ClearNfcHistory,
+    SaveNfcCard {
+        name: Option<String>,
+        uid: String,
+        protocol: String,
+        card_type: String,
+        atqa: Option<String>,
+        sak: Option<String>,
+    },
+    DeleteNfcCard { id: String },
+    StartNfcEmulate {
+        uid: String,
+        sak: Option<String>,
+        atqa: Option<String>,
+        label: Option<String>,
+    },
+    StopNfcEmulate,
     QueryTitanM,
     SampleSpectral,
     SetActiveEdge { enabled: bool },
@@ -84,6 +100,20 @@ pub struct NfcTag {
     pub atqa: Option<String>,
     pub sak: Option<String>,
     pub seen_at: u64,
+    pub emulatable: bool,
+    pub emulate_note: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SavedNfcCard {
+    pub id: String,
+    pub name: String,
+    pub uid: String,
+    pub protocol: String,
+    pub card_type: String,
+    pub atqa: Option<String>,
+    pub sak: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -94,6 +124,10 @@ pub struct NfcState {
     pub card_count: u32,
     pub last_tag: Option<NfcTag>,
     pub history: Vec<NfcTag>,
+    pub emulating: bool,
+    pub emulated_uid: Option<String>,
+    pub emulated_label: Option<String>,
+    pub wallet: Vec<SavedNfcCard>,
     pub error: Option<String>,
 }
 

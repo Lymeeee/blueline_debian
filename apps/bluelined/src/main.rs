@@ -100,6 +100,37 @@ impl DaemonCtx {
                 self.nfc.clear_history();
                 Response::ok_state(self.snapshot(), Some("已清空刷卡记录".to_owned()))
             }
+            Request::SaveNfcCard {
+                name,
+                uid,
+                protocol,
+                card_type,
+                atqa,
+                sak,
+            } => match self.nfc.save_card(name, uid, protocol, card_type, atqa, sak) {
+                Ok(msg) => Response::ok_state(self.snapshot(), Some(msg)),
+                Err(e) => Response::err(e),
+            },
+            Request::DeleteNfcCard { id } => match self.nfc.delete_card(&id) {
+                Ok(()) => Response::ok_state(self.snapshot(), Some("已从卡包移除".to_owned())),
+                Err(e) => Response::err(e),
+            },
+            Request::StartNfcEmulate {
+                uid,
+                sak,
+                atqa,
+                label,
+            } => match self.nfc.start_emulate(uid, sak, atqa, label) {
+                Ok(()) => Response::ok_state(
+                    self.snapshot(),
+                    Some("已开启门禁卡模拟，请将手机背面贴近读卡器".to_owned()),
+                ),
+                Err(e) => Response::err(e),
+            },
+            Request::StopNfcEmulate => {
+                self.nfc.stop_emulate();
+                Response::ok_state(self.snapshot(), Some("已停止模拟卡（PN557 硬断电）".to_owned()))
+            }
             Request::QueryTitanM => {
                 let info = titanm::query_titanm();
                 *self.last_titanm.lock().unwrap() = Some(info);
@@ -271,6 +302,15 @@ fn main() {
             Some("on") => Request::SetNfc { enabled: true },
             Some("off") => Request::SetNfc { enabled: false },
             Some("clear") => Request::ClearNfcHistory,
+            Some("emulate") => match sub.get(2).map(String::as_str) {
+                Some("off") | None => Request::StopNfcEmulate,
+                Some(uid) => Request::StartNfcEmulate {
+                    uid: uid.to_owned(),
+                    sak: sub.get(3).cloned(),
+                    atqa: sub.get(4).cloned(),
+                    label: None,
+                },
+            },
             _ => Request::State,
         },
         Some("gnss") | Some("gps") => match sub.get(1).map(String::as_str) {

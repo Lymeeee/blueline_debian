@@ -22,7 +22,7 @@
 | **线性马达** | ✅ 可用 | `i2c5` 上的 `cs40l20`，由 `bluelined` 提供清脆短振并可在 Pixel Manager 外设页直接测试多种触感波形 |
 | **相机 & 闪光灯** | ✅ 可用 | 后摄 IMX363（2016×1512 60fps binned 低果冻预览 + 12MP 全像素连拍）+ `lc898219xi` 闭环 VCM 连续对焦 + `lc898123f40` 纯陀螺仪 OIS（`STILL` 防果冻、关闭未校准 Shift）+ 60Hz Smith Predictor 平滑自动曝光 + 双前摄 IMX355（含 `ak7375` AF）+ PMI8998 双色温闪光灯/手电筒 |
 | **传感器 / SLPI** | ✅ 可用 | `hexagonrpcd` + `libssc` + `iio-sensor-proxy` 与 Phonewave `steinerd`（修复跳过 0 Hz SSC 档位、稳定 ≥20 Hz 连续采样）均已接通，加速度计/陀螺仪/磁力计/环境光/距离传感器工作正常；后置 **ST VD6281** 6 通道多光谱传感器（补丁 `0026`，IIO 按需单次/连测采样 + 500ms 自动断电）在 Pixel Manager 展示色温与 6 通道柱状图；SLPI Active Edge（`max11261`）默认禁用保护深睡，可在 Pixel Manager 芯片页按需开关 |
-| **NFC** | ✅ 可用 | NXP PN557（`i2c3 @ 0x28`），启用 `CONFIG_NFC_DIGITAL`；`bluelined` 原生 Rust Linux Generic Netlink 读卡（不依赖 `neard`，关闭时硬断电零功耗），Pixel Manager 独立 **NFC** 页提供手机图形化读卡、卡片类型识别、一键复制 UID、刷卡历史记录与双振反馈 |
+| **NFC** | ✅ 可用 | NXP PN557（`i2c3 @ 0x28`），启用 `CONFIG_NFC_DIGITAL` 并补丁 `0027` 放开 Listen Mode 卡模拟；`bluelined` 原生 Rust Generic Netlink 读卡与门禁卡模拟（关闭时硬断电零功耗），Pixel Manager 独立 **NFC** 页提供读卡、可模拟判定（不可模拟自动隐藏模拟按钮并说明原因）、持久化卡包、一键模拟未加密 ISO14443-A UID 门禁卡、一键复制 UID 与刷卡历史 |
 | **Titan M 安全芯片** | ✅ 可用 | Google Citadel（`spi4 @ 0`，补丁 `0025`），暴露 `/dev/citadel0`；`bluelined` 原生 Rust Nugget V1 客户端按需读取固件版本、Chip ID、Board ID 与深睡统计并在 Pixel Manager 展示 |
 | **温控** | ✅ 可用 | 已补齐 6 路 PM8998 ADC 热敏分区（`xo` / `sdm-skin` / `quiet` / `pa` / `pmi` / `usbc`） |
 | **休眠 (`s2idle`)** | ✅ 可用 | 高通 PSCI 固件不提供 `deep` (S3)，系统走 `s2idle` + `CXSD`/`AOSD`。修完 UFS/GDSC/`clk-rpmh`/`MM1`/`ALC` 后，`7.43s` `s2idle` 实测 `qcom_stats` `cxsd` **91.8%**（`6.82s` / 24 次）、`aosd` **91.4%**（`6.79s` / 24 次），干净唤醒无看门狗 |
@@ -84,7 +84,7 @@ sudo mount -o ro /dev/disk/by-partlabel/modem_a /mnt/modem
 
 ## 目录速览
 
-* `kernel/`：内核构建脚本、`config-sdm845.aarch64`、`debian-blueline.fragment` 和 `patches/0001..0026`
+* `kernel/`：内核构建脚本、`config-sdm845.aarch64`、`debian-blueline.fragment` 和 `patches/0001..0027`
 * `apps/`：统一 Rust 硬件守护 `bluelined`、原生 GPUI 应用 **Pixel Manager**（`blueline-apps`，整合电源/NFC/外设/芯片/OTA）与离线充电界面 `blueline-charger`
 * `packaging/`：Denial/Phonewave 应用与 Droidloom 的 Debian 打包脚本及本地补丁
 * `rootfs/`：`build-rootfs.sh`、`pack-bootimg.sh`、`pack-overlay-deb.sh` 及 `overlay/`（systemd 服务、调度/IRQ 调优、sleep 钩子、UCM2、`/etc/braun` 相机配置、OTA apply 脚本）

@@ -1,5 +1,7 @@
 use std::collections::HashMap;
+use std::fs;
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,10 +9,11 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::power::{read_trimmed, write_state_file};
-use crate::protocol::{NfcState, NfcTag};
+use crate::protocol::{NfcState, NfcTag, SavedNfcCard};
 use crate::torch_haptic::play_haptic;
 
 const NFC_STATE_FILE: &str = "/var/lib/blueline/nfc";
+const NFC_WALLET_FILE: &str = "/var/lib/blueline/nfc-wallet.json";
 const MAX_HISTORY: usize = 20;
 
 const SOL_NETLINK: libc::c_int = 270;
@@ -66,6 +69,69 @@ const POLL_PROTOCOLS: u32 = NFC_PROTO_ISO14443_MASK
     | NFC_PROTO_ISO15693_MASK
     | NFC_PROTO_JEWEL_MASK;
 
+fn load_wallet() -> Vec<SavedNfcCard> {
+    let raw = read_trimmed(NFC_WALLET_FILE);
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    serde_json::from_str::<Vec<SavedNfcCard>>(&raw).unwrap_or_default()
+}
+
+fn persist_wallet(wallet: &[SavedNfcCard]) -> Result<(), String> {
+    let json = serde_json::to_string_pretty(wallet).map_err(|e| e.to_string())?;
+    write_state_file(NFC_WALLET_FILE, &json)
+}
+
+fn card_emulation_sysfs_path(dev_name: &str) -> String {
+    format!("/sys/class/nfc/{dev_name}/card_emulation")
+}
+
+fn parse_uid_byte_len(uid: &str) -> Option<usize> {
+    let hex_only: String = uid
+        .chars()
+        .filter(|c| *c != ':' && *c != '-' && !c.is_whitespace())
+        .collect();
+    if hex_only.is_empty() || hex_only.len() % 2 != 0 || !hex_only.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(hex_only.len() / 2)
+}
+
+fn assess_emulability(proto_mask: u32, uid: &str, sak: Option<u8>) -> (bool, String) {
+    if (proto_mask & NFC_PROTO_FELICA_MASK) != 0 {
+        return (false, "FeliCa 卡片协议不支持模拟".to_owned());
+    }
+    if (proto_mask & NFC_PROTO_ISO14443_B_MASK) != 0 {
+        return (false, "ISO14443-B（二代证/加密门禁）不支持模拟".to_owned());
+    }
+    if (proto_mask & NFC_PROTO_ISO15693_MASK) != 0 {
+        return (false, "ISO15693 远距标签不支持模拟".to_owned());
+    }
+    if (proto_mask & NFC_PROTO_JEWEL_MASK) != 0 {
+        return (false, "Topaz/Jewel 标签不支持模拟".to_owned());
+    }
+    let is_nfca = (proto_mask & (NFC_PROTO_ISO14443_MASK | NFC_PROTO_MIFARE_MASK)) != 0;
+    if !is_nfca {
+        return (false, "当前协议不支持卡模拟".to_owned());
+    }
+    let Some(ulen) = parse_uid_byte_len(uid) else {
+        return (false, "UID 格式无效，无法模拟".to_owned());
+    };
+    if ulen != 4 && ulen != 7 && ulen != 10 {
+        return (false, format!("{ulen} 字节 UID 不符合 ISO14443-A 模拟规范"));
+    }
+    let note = match sak {
+        Some(0x08 | 0x09 | 0x18 | 0x88) => {
+            "支持未加密 UID 门禁模拟（若读卡器校验加密扇区密钥则无法刷开）".to_owned()
+        }
+        Some(0x20 | 0x28 | 0x38) => {
+            "支持未加密 UID 门禁模拟（银行卡/加密交通卡密钥受保护不可复制）".to_owned()
+        }
+        _ => "支持 ISO14443-A UID 模拟".to_owned(),
+    };
+    (true, note)
+}
+
 pub struct NfcManager {
     state: Arc<Mutex<NfcState>>,
     stop_flag: Arc<AtomicBool>,
@@ -78,10 +144,12 @@ impl NfcManager {
             read_trimmed(NFC_STATE_FILE).to_ascii_lowercase().as_str(),
             "1" | "on" | "true" | "enabled"
         );
+        let wallet = load_wallet();
         let mgr = Self {
             state: Arc::new(Mutex::new(NfcState {
                 enabled: initial_on,
                 state: if initial_on { "starting" } else { "off" }.to_owned(),
+                wallet,
                 ..Default::default()
             })),
             stop_flag: Arc::new(AtomicBool::new(false)),
@@ -98,6 +166,9 @@ impl NfcManager {
     }
 
     pub fn set_enabled(&self, enabled: bool) -> Result<(), String> {
+        if self.state.lock().unwrap().emulating {
+            self.stop_emulate();
+        }
         write_state_file(NFC_STATE_FILE, if enabled { "on" } else { "off" })?;
         if enabled {
             self.start_worker();
@@ -105,6 +176,150 @@ impl NfcManager {
             self.stop_worker();
         }
         Ok(())
+    }
+
+    pub fn save_card(
+        &self,
+        name: Option<String>,
+        uid: String,
+        protocol: String,
+        card_type: String,
+        atqa: Option<String>,
+        sak: Option<String>,
+    ) -> Result<String, String> {
+        let Some(ulen) = parse_uid_byte_len(&uid) else {
+            return Err("无效的 UID".to_owned());
+        };
+        if ulen != 4 && ulen != 7 && ulen != 10 {
+            return Err("仅支持保存 4/7/10 字节 ISO14443-A 卡片".to_owned());
+        }
+        let mut st = self.state.lock().unwrap();
+        if st.wallet.iter().any(|c| c.uid.eq_ignore_ascii_case(&uid)) {
+            return Ok("该卡片已在卡包中".to_owned());
+        }
+        let idx = st.wallet.len() + 1;
+        let card_name = name
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("门禁卡 {idx}"));
+        let id = format!(
+            "card-{}-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0),
+            idx
+        );
+        st.wallet.insert(
+            0,
+            SavedNfcCard {
+                id,
+                name: card_name.clone(),
+                uid,
+                protocol,
+                card_type,
+                atqa,
+                sak,
+            },
+        );
+        persist_wallet(&st.wallet)?;
+        Ok(format!("已保存到卡包：{card_name}"))
+    }
+
+    pub fn delete_card(&self, id: &str) -> Result<(), String> {
+        let mut st = self.state.lock().unwrap();
+        let before = st.wallet.len();
+        st.wallet.retain(|c| c.id != id);
+        if st.wallet.len() == before {
+            return Err("卡包中未找到该卡片".to_owned());
+        }
+        persist_wallet(&st.wallet)
+    }
+
+    pub fn start_emulate(
+        &self,
+        uid: String,
+        sak: Option<String>,
+        atqa: Option<String>,
+        label: Option<String>,
+    ) -> Result<(), String> {
+        let Some(ulen) = parse_uid_byte_len(&uid) else {
+            return Err("UID 格式无效".to_owned());
+        };
+        if ulen != 4 && ulen != 7 && ulen != 10 {
+            return Err("仅支持模拟 4/7/10 字节 ISO14443-A UID".to_owned());
+        }
+
+        // Stop reader polling if active
+        self.stop_worker();
+        let _ = write_state_file(NFC_STATE_FILE, "off");
+
+        ensure_modules();
+        let mut nl = NfcNetlink::connect()?;
+        let devs = nl.get_devices()?;
+        let Some((dev_idx, dev_name, _)) = devs.into_iter().next() else {
+            return Err("未检测到 NXP PN557 NFC 适配器".to_owned());
+        };
+
+        let sysfs = card_emulation_sysfs_path(&dev_name);
+        if !Path::new(&sysfs).exists() {
+            return Err("当前内核未启用 PN557 卡模拟接口（请先完成本次内核 OTA 重启）".to_owned());
+        }
+
+        nl.dev_up(dev_idx)?;
+
+        let sak_s = sak.unwrap_or_else(|| "20".to_owned());
+        let default_atqa = match ulen {
+            7 => "0044",
+            10 => "0084",
+            _ => "0004",
+        };
+        let atqa_s = atqa.unwrap_or_else(|| default_atqa.to_owned());
+        let cmd_str = format!("{uid} {sak_s} {atqa_s}\n");
+
+        if let Err(e) = fs::write(&sysfs, cmd_str.as_bytes()) {
+            nl.dev_down(dev_idx);
+            return Err(format!("启动 PN557 卡模拟失败: {e}"));
+        }
+
+        play_haptic("double");
+        let mut st = self.state.lock().unwrap();
+        st.enabled = false;
+        st.emulating = true;
+        st.state = "emulating".to_owned();
+        st.device = Some(dev_name);
+        st.emulated_uid = Some(uid);
+        st.emulated_label = label;
+        st.error = None;
+        Ok(())
+    }
+
+    pub fn stop_emulate(&self) {
+        let dev_name = self
+            .state
+            .lock()
+            .unwrap()
+            .device
+            .clone()
+            .unwrap_or_else(|| "nfc0".to_owned());
+        let sysfs = card_emulation_sysfs_path(&dev_name);
+        if Path::new(&sysfs).exists() {
+            let _ = fs::write(&sysfs, "off\n");
+        }
+        if let Ok(mut nl) = NfcNetlink::connect() {
+            if let Ok(devs) = nl.get_devices() {
+                if let Some((dev_idx, _, _)) = devs.first() {
+                    nl.dev_down(*dev_idx);
+                }
+            }
+        }
+        let mut st = self.state.lock().unwrap();
+        st.emulating = false;
+        st.emulated_uid = None;
+        st.emulated_label = None;
+        if !st.enabled {
+            st.state = "off".to_owned();
+        }
+        st.error = None;
     }
 
     pub fn clear_history(&self) {
@@ -118,6 +333,9 @@ impl NfcManager {
     }
 
     pub fn shutdown(&self) {
+        if self.state.lock().unwrap().emulating {
+            self.stop_emulate();
+        }
         self.stop_worker();
     }
 
@@ -591,6 +809,8 @@ fn describe_target(attrs: &HashMap<u16, Vec<u8>>) -> NfcTag {
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
+    let (emulatable, emulate_note) = assess_emulability(proto_mask, &uid, sak_byte);
+
     NfcTag {
         uid,
         protocol: if protos.is_empty() {
@@ -602,6 +822,8 @@ fn describe_target(attrs: &HashMap<u16, Vec<u8>>) -> NfcTag {
         atqa,
         sak,
         seen_at,
+        emulatable,
+        emulate_note,
     }
 }
 

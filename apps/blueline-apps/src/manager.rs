@@ -641,7 +641,7 @@ impl PixelManagerView {
             .rounded(control_radius(&self.look))
             .bg(control_fill(&self.look))
             .children(toggle_options.iter().map(|&(enabled, label)| {
-                let selected = nfc.enabled == enabled;
+                let selected = !nfc.emulating && nfc.enabled == enabled;
                 segmented_option(
                     &self.look,
                     if enabled { "nfc-on" } else { "nfc-off" },
@@ -654,15 +654,25 @@ impl PixelManagerView {
                 )
             }));
 
-        let status_text = if !nfc.enabled {
+        let status_text = if nfc.emulating {
+            format!(
+                "正在模拟门禁卡 · {}（贴近读卡器即可刷卡，不用时请点下方停止以恢复 0 功耗）",
+                nfc.emulated_uid.as_deref().unwrap_or("--")
+            )
+        } else if !nfc.enabled {
             "NXP PN557 已硬断电（不消耗待机电流，不影响 91%+ s2idle 深睡）".to_owned()
         } else if let Some(err) = &nfc.error {
             format!("读卡器错误：{err}")
         } else {
             let dev = nfc.device.as_deref().unwrap_or("nfc0");
             match nfc.state.as_str() {
-                "tag" => format!("读卡器 {dev} 运行中 · 累计已读取 {} 张卡片（可继续刷下一张）", nfc.card_count),
-                "polling" => format!("读卡器 {dev} 已就绪 · 请将 NFC 卡片或标签贴近 Pixel 3 背面中上部"),
+                "tag" => format!(
+                    "读卡器 {dev} 运行中 · 累计已读取 {} 张卡片（可继续刷下一张）",
+                    nfc.card_count
+                ),
+                "polling" => {
+                    format!("读卡器 {dev} 已就绪 · 请将 NFC 卡片或标签贴近 Pixel 3 背面中上部")
+                }
                 _ => "正在唤醒 NXP PN557 读卡器...".to_owned(),
             }
         };
@@ -682,9 +692,164 @@ impl PixelManagerView {
             );
 
         let mut body = vec![
-            section_chip(&self.look, "NXP PN557 NFC 读卡器").into_any_element(),
+            section_chip(&self.look, "NXP PN557 NFC 读卡与模拟").into_any_element(),
             ctrl_island.into_any_element(),
         ];
+
+        // Active card emulation banner
+        if nfc.emulating {
+            let emu_uid = nfc.emulated_uid.clone().unwrap_or_else(|| "--".to_owned());
+            let emu_label = nfc
+                .emulated_label
+                .clone()
+                .unwrap_or_else(|| "ISO14443-A UID 门禁卡".to_owned());
+            let emu_banner = island(&self.look)
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .px(px(ROW_PAD))
+                .py(px(14.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(solid(self.look.accent))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(format!("模拟运行中 · {emu_label}")),
+                )
+                .child(
+                    div()
+                        .text_size(px(20.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(emu_uid),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(solid(self.look.palette.secondary))
+                        .child("请将手机背面中上部贴近门禁读卡器。"),
+                )
+                .child(div().flex().child(action_button(
+                    &self.look,
+                    "nfc-stop-emu",
+                    "停止模拟（关闭 NFC）",
+                    ButtonFill::Destructive,
+                    true,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.send_cmd(Request::StopNfcEmulate, None, true, cx);
+                    }),
+                )));
+            body.push(section_chip(&self.look, "当前正在模拟").into_any_element());
+            body.push(emu_banner.into_any_element());
+        }
+
+        // Saved card wallet
+        if !nfc.wallet.is_empty() {
+            let secondary = self.look.palette.secondary;
+            let mut wallet_island = island(&self.look).flex().flex_col();
+            for (idx, card) in nfc.wallet.iter().enumerate() {
+                if idx > 0 {
+                    wallet_island = wallet_island.child(separator(&self.look, ROW_PAD));
+                }
+                let is_active =
+                    nfc.emulating && nfc.emulated_uid.as_deref() == Some(card.uid.as_str());
+                let uid_em = card.uid.clone();
+                let sak_em = card.sak.clone();
+                let atqa_em = card.atqa.clone();
+                let name_em = card.name.clone();
+                let id_del = card.id.clone();
+
+                let emu_btn = if is_active {
+                    action_button(
+                        &self.look,
+                        format!("wallet-stop-{idx}"),
+                        "停止",
+                        ButtonFill::Destructive,
+                        true,
+                        cx.listener(|this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.send_cmd(Request::StopNfcEmulate, None, true, cx);
+                        }),
+                    )
+                } else {
+                    action_button(
+                        &self.look,
+                        format!("wallet-emu-{idx}"),
+                        "模拟",
+                        ButtonFill::Accent,
+                        true,
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.send_cmd(
+                                Request::StartNfcEmulate {
+                                    uid: uid_em.clone(),
+                                    sak: sak_em.clone(),
+                                    atqa: atqa_em.clone(),
+                                    label: Some(name_em.clone()),
+                                },
+                                None,
+                                true,
+                                cx,
+                            );
+                        }),
+                    )
+                };
+
+                let del_btn = action_button(
+                    &self.look,
+                    format!("wallet-del-{idx}"),
+                    "删除",
+                    ButtonFill::Control,
+                    true,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.send_cmd(
+                            Request::DeleteNfcCard {
+                                id: id_del.clone(),
+                            },
+                            None,
+                            true,
+                            cx,
+                        );
+                    }),
+                );
+
+                wallet_island = wallet_island.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .px(px(ROW_PAD))
+                        .py(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child(card.name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(solid(secondary))
+                                        .child(card.uid.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(solid(secondary))
+                                .child(format!("{} · {}", card.card_type, card.protocol)),
+                        )
+                        .child(div().flex().gap(px(8.)).child(emu_btn).child(del_btn)),
+                );
+            }
+            body.push(section_chip(&self.look, "我的卡包").into_any_element());
+            body.push(wallet_island.into_any_element());
+        }
 
         if let Some(tag) = &nfc.last_tag {
             let uid_copy = tag.uid.clone();
@@ -731,34 +896,111 @@ impl PixelManagerView {
                     .child(info_row(&self.look, "SAK (SEL_RES)", format!("0x{sak}")));
             }
 
+            if !tag.emulate_note.is_empty() {
+                card = card
+                    .child(separator(&self.look, ROW_PAD))
+                    .child(
+                        div()
+                            .px(px(ROW_PAD))
+                            .py(px(10.))
+                            .text_size(px(12.))
+                            .text_color(solid(self.look.palette.secondary))
+                            .child(tag.emulate_note.clone()),
+                    );
+            }
+
+            let mut btns: Vec<AnyElement> = vec![action_button(
+                &self.look,
+                "nfc-copy-uid",
+                "复制 UID",
+                if tag.emulatable {
+                    ButtonFill::Control
+                } else {
+                    ButtonFill::Accent
+                },
+                true,
+                cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.copy_text(uid_copy.clone(), "UID", cx);
+                }),
+            )];
+
+            // Only show Save & Emulate buttons when this card is actually emulatable
+            if tag.emulatable {
+                let save_uid = tag.uid.clone();
+                let save_proto = tag.protocol.clone();
+                let save_type = tag.card_type.clone();
+                let save_atqa = tag.atqa.clone();
+                let save_sak = tag.sak.clone();
+                btns.push(action_button(
+                    &self.look,
+                    "nfc-save-card",
+                    "存卡包",
+                    ButtonFill::Control,
+                    true,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.send_cmd(
+                            Request::SaveNfcCard {
+                                name: None,
+                                uid: save_uid.clone(),
+                                protocol: save_proto.clone(),
+                                card_type: save_type.clone(),
+                                atqa: save_atqa.clone(),
+                                sak: save_sak.clone(),
+                            },
+                            None,
+                            true,
+                            cx,
+                        );
+                    }),
+                ));
+
+                let emu_uid = tag.uid.clone();
+                let emu_sak = tag.sak.clone();
+                let emu_atqa = tag.atqa.clone();
+                let emu_type = tag.card_type.clone();
+                btns.push(action_button(
+                    &self.look,
+                    "nfc-emu-now",
+                    "模拟此卡",
+                    ButtonFill::Accent,
+                    true,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.send_cmd(
+                            Request::StartNfcEmulate {
+                                uid: emu_uid.clone(),
+                                sak: emu_sak.clone(),
+                                atqa: emu_atqa.clone(),
+                                label: Some(emu_type.clone()),
+                            },
+                            None,
+                            true,
+                            cx,
+                        );
+                    }),
+                ));
+            }
+
             card = card.child(
                 div()
                     .px(px(ROW_PAD))
                     .py(px(12.))
                     .flex()
-                    .gap(px(10.))
-                    .child(action_button(
-                        &self.look,
-                        "nfc-copy-uid",
-                        "复制卡号 UID",
-                        ButtonFill::Accent,
-                        true,
-                        cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            cx.stop_propagation();
-                            this.copy_text(uid_copy.clone(), "UID", cx);
-                        }),
-                    )),
+                    .gap(px(8.))
+                    .children(btns),
             );
 
             body.push(section_chip(&self.look, "当前卡片详情").into_any_element());
             body.push(card.into_any_element());
-        } else {
+        } else if !nfc.emulating {
             let empty_card = island(&self.look)
                 .px(px(ROW_PAD))
                 .py(px(16.))
                 .text_size(px(13.))
                 .text_color(solid(self.look.palette.secondary))
-                .child("尚未读取到卡片。支持门禁卡（MIFARE Classic / Ultralight / NTAG）、交通卡与银行卡（ISO-DEP / FeliCa）、ISO14443-B 及 ISO15693 标签。");
+                .child("尚未读取到卡片。支持读取门禁卡、交通卡/银行卡、ISO14443-B 与 ISO15693；读到可模拟的 ISO14443-A UID 门禁卡后可一键保存到卡包并模拟。");
             body.push(section_chip(&self.look, "当前卡片详情").into_any_element());
             body.push(empty_card.into_any_element());
         }
@@ -772,6 +1014,11 @@ impl PixelManagerView {
                     hist_island = hist_island.child(separator(&self.look, ROW_PAD));
                 }
                 let uid_for_click = item.uid.clone();
+                let tag_badge = if item.emulatable {
+                    "可模拟"
+                } else {
+                    "仅读"
+                };
                 hist_island = hist_island.child(
                     div()
                         .id(format!("nfc-hist-{idx}"))
@@ -802,7 +1049,10 @@ impl PixelManagerView {
                                     div()
                                         .text_size(px(12.))
                                         .text_color(solid(secondary))
-                                        .child(format!("{} · {}", item.card_type, item.protocol)),
+                                        .child(format!(
+                                            "{} · {} · {tag_badge}",
+                                            item.card_type, item.protocol
+                                        )),
                                 ),
                         )
                         .child(
