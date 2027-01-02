@@ -654,7 +654,9 @@ impl PixelManagerView {
                 )
             }));
 
-        let status_text = if nfc.emulating {
+        let status_text = if nfc.reading_mfc {
+            "正在扫描 MIFARE Classic（M1）扇区，请保持卡片紧贴手机背面中上部...".to_owned()
+        } else if nfc.emulating {
             format!(
                 "正在模拟门禁卡 · {}（贴近读卡器即可刷卡，不用时请点下方停止以恢复 0 功耗）",
                 nfc.emulated_uid.as_deref().unwrap_or("--")
@@ -1003,6 +1005,181 @@ impl PixelManagerView {
                 .child("尚未读取到卡片。支持读取门禁卡、交通卡/银行卡、ISO14443-B 与 ISO15693；读到可模拟的 ISO14443-A UID 门禁卡后可一键保存到卡包并模拟。");
             body.push(section_chip(&self.look, "当前卡片详情").into_any_element());
             body.push(empty_card.into_any_element());
+        }
+
+        // MIFARE Classic (M1) standard-key sector reader
+        {
+            let secondary = self.look.palette.secondary;
+            let accent = self.look.accent;
+            let mut mfc_btns: Vec<AnyElement> = vec![action_button(
+                &self.look,
+                "nfc-read-mfc",
+                if nfc.reading_mfc {
+                    "正在扫描扇区…"
+                } else {
+                    "读取 M1 扇区"
+                },
+                ButtonFill::Accent,
+                !nfc.reading_mfc,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.send_cmd(Request::ReadMifareSectors, None, true, cx);
+                }),
+            )];
+
+            if let Some(dump) = &nfc.mfc_dump {
+                if !dump.sectors.is_empty() {
+                    let mut export = format!(
+                        "UID: {}\nType: {}\nUnlocked: {}/{}\n",
+                        dump.uid, dump.card_type, dump.unlocked_sectors, dump.total_sectors
+                    );
+                    for s in &dump.sectors {
+                        if s.unlocked {
+                            export.push_str(&format!(
+                                "\n[Sector {:02} · {} {}]\n",
+                                s.sector,
+                                s.key_type.as_deref().unwrap_or("Key"),
+                                s.key_hex.as_deref().unwrap_or("")
+                            ));
+                            for blk in &s.blocks {
+                                export.push_str(blk);
+                                export.push('\n');
+                            }
+                        } else {
+                            export.push_str(&format!("\n[Sector {:02} · Protected]\n", s.sector));
+                        }
+                    }
+                    mfc_btns.push(action_button(
+                        &self.look,
+                        "nfc-copy-mfc",
+                        "复制数据",
+                        ButtonFill::Control,
+                        true,
+                        cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.haptic_tick(cx);
+                            cx.write_to_clipboard(ClipboardItem::new_string(export.clone()));
+                            this.show_notice("已复制 M1 扇区数据".to_owned(), false, cx);
+                        }),
+                    ));
+                }
+                mfc_btns.push(action_button(
+                    &self.look,
+                    "nfc-clear-mfc",
+                    "清除",
+                    ButtonFill::Control,
+                    true,
+                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.send_cmd(Request::ClearMifareDump, None, true, cx);
+                    }),
+                ));
+            }
+
+            let mut mfc_island = island(&self.look)
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .px(px(ROW_PAD))
+                        .py(px(12.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(solid(secondary))
+                                .child(if nfc.reading_mfc {
+                                    "请将 MIFARE Classic（M1）卡片紧贴 Pixel 3 背面中上部不要移动，读取完成后自动恢复原 NFC 状态。"
+                                } else {
+                                    "通过 PN557 TagCmd 接口使用公开标准密钥（FF..FF / MAD / NDEF / 00..00）读取 M1 扇区；自有卡片自定义密钥可按行写入 /var/lib/blueline/mfc-keys.txt。"
+                                }),
+                        )
+                        .child(div().flex().gap(px(8.)).children(mfc_btns)),
+                );
+
+            if let Some(dump) = &nfc.mfc_dump {
+                if !dump.uid.is_empty() || dump.error.is_some() {
+                    mfc_island = mfc_island.child(separator(&self.look, ROW_PAD));
+                    let mut summary_box = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .px(px(ROW_PAD))
+                        .py(px(10.));
+                    if !dump.uid.is_empty() {
+                        summary_box = summary_box.child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(format!(
+                                    "{} · {} · 已解锁 {}/{} 扇区",
+                                    dump.uid,
+                                    dump.card_type,
+                                    dump.unlocked_sectors,
+                                    dump.total_sectors
+                                )),
+                        );
+                    }
+                    if let Some(err) = &dump.error {
+                        summary_box = summary_box.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(solid(secondary))
+                                .child(err.clone()),
+                        );
+                    }
+                    mfc_island = mfc_island.child(summary_box);
+                }
+
+                for sec in &dump.sectors {
+                    mfc_island = mfc_island.child(separator(&self.look, ROW_PAD));
+                    if sec.unlocked {
+                        let mut sec_col = div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .px(px(ROW_PAD))
+                            .py(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(solid(accent))
+                                    .child(format!(
+                                        "扇区 {:02} · {} {}",
+                                        sec.sector,
+                                        sec.key_type.as_deref().unwrap_or("Key"),
+                                        sec.key_hex.as_deref().unwrap_or("")
+                                    )),
+                            );
+                        for blk in &sec.blocks {
+                            sec_col = sec_col.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(solid(secondary))
+                                    .child(blk.clone()),
+                            );
+                        }
+                        mfc_island = mfc_island.child(sec_col);
+                    } else {
+                        mfc_island = mfc_island.child(
+                            div()
+                                .px(px(ROW_PAD))
+                                .py(px(8.))
+                                .text_size(px(12.))
+                                .text_color(solid(secondary))
+                                .child(format!("扇区 {:02} · 已加密保护", sec.sector)),
+                        );
+                    }
+                }
+            }
+
+            body.push(
+                section_chip(&self.look, "MIFARE Classic 扇区读取（标准密钥）").into_any_element(),
+            );
+            body.push(mfc_island.into_any_element());
         }
 
         if !nfc.history.is_empty() {

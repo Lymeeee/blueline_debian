@@ -32,6 +32,8 @@ pub enum Request {
         label: Option<String>,
     },
     StopNfcEmulate,
+    ReadMifareSectors,
+    ClearMifareDump,
     QueryTitanM,
     SampleSpectral,
     SetActiveEdge { enabled: bool },
@@ -131,6 +133,25 @@ pub struct SavedNfcCard {
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct MfcSector {
+    pub sector: u8,
+    pub unlocked: bool,
+    pub key_type: Option<String>,
+    pub key_hex: Option<String>,
+    pub blocks: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct MfcDump {
+    pub uid: String,
+    pub card_type: String,
+    pub total_sectors: u8,
+    pub unlocked_sectors: u8,
+    pub sectors: Vec<MfcSector>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct NfcState {
     pub enabled: bool,
     pub state: String,
@@ -142,6 +163,8 @@ pub struct NfcState {
     pub emulated_uid: Option<String>,
     pub emulated_label: Option<String>,
     pub wallet: Vec<SavedNfcCard>,
+    pub reading_mfc: bool,
+    pub mfc_dump: Option<MfcDump>,
     pub error: Option<String>,
 }
 

@@ -1,0 +1,135 @@
+From 60d3228a59aa18e8fcd61450e4b0294daa92b42a Mon Sep 17 00:00:00 2001
+From: dev <dev@local>
+Date: Sat, 2 Jan 2027 20:40:12 +0800
+Subject: [PATCH] nfc: nxp-nci: enable MIFARE Classic TagCmd (0x80) RF
+ interface
+
+Bump NCI_MAX_SUPPORTED_RF_INTERFACES to 8 so NXP PN557's proprietary
+0x80 (TagCmd MIFARE Classic) interface is not truncated during NCI 2.0
+CORE_INIT parsing, register RF_DISCOVER_MAP poll mapping for 0x80 -> 0x80,
+implement nxp_nci_get_rfprotocol() mapping 0x80 to NFC_PROTO_MIFARE_MASK,
+and allow 0x80 activation notifications so standard AF_NFC raw sockets
+can authenticate and read MIFARE Classic sectors.
+---
+ drivers/nfc/nxp-nci/core.c | 11 +++++++++++
+ include/net/nfc/nci_core.h |  2 +-
+ net/nfc/nci/core.c         | 29 ++++++++++++++++++++++++++++-
+ net/nfc/nci/ntf.c          |  1 +
+ 4 files changed, 41 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/nfc/nxp-nci/core.c b/drivers/nfc/nxp-nci/core.c
+index 10adf35..9679f10 100644
+--- a/drivers/nfc/nxp-nci/core.c
++++ b/drivers/nfc/nxp-nci/core.c
+@@ -354,11 +354,22 @@ static const struct nci_driver_ops nxp_nci_core_ops[] = {
+ 	},
+ };
+ 
++#define NXP_NCI_RF_PROTOCOL_MIFARE		0x80
++
++static __u32 nxp_nci_get_rfprotocol(struct nci_dev *ndev, __u8 rf_protocol)
++{
++	if (rf_protocol == NXP_NCI_RF_PROTOCOL_MIFARE)
++		return NFC_PROTO_MIFARE_MASK;
++
++	return 0;
++}
++
+ static const struct nci_ops nxp_nci_ops = {
+ 	.open = nxp_nci_open,
+ 	.close = nxp_nci_close,
+ 	.send = nxp_nci_send,
+ 	.fw_download = nxp_nci_fw_download,
++	.get_rfprotocol = nxp_nci_get_rfprotocol,
+ 	.core_ops = nxp_nci_core_ops,
+ 	.n_core_ops = ARRAY_SIZE(nxp_nci_core_ops),
+ };
+diff --git a/include/net/nfc/nci_core.h b/include/net/nfc/nci_core.h
+index 664d505..eeb34da 100644
+--- a/include/net/nfc/nci_core.h
++++ b/include/net/nfc/nci_core.h
+@@ -90,7 +90,7 @@ struct nci_ops {
+ 	size_t n_core_ops;
+ };
+ 
+-#define NCI_MAX_SUPPORTED_RF_INTERFACES		4
++#define NCI_MAX_SUPPORTED_RF_INTERFACES		8
+ #define NCI_MAX_DISCOVERED_TARGETS		10
+ #define NCI_MAX_NUM_NFCEE   255
+ #define NCI_MAX_CONN_ID		7
+diff --git a/net/nfc/nci/core.c b/net/nfc/nci/core.c
+index 73e3a96..20ae075 100644
+--- a/net/nfc/nci/core.c
++++ b/net/nfc/nci/core.c
+@@ -177,6 +177,20 @@ static void nci_init_req(struct nci_dev *ndev, const void *opt)
+ 	nci_send_cmd(ndev, NCI_OP_CORE_INIT_CMD, plen, opt);
+ }
+ 
++#define NCI_RF_PROTOCOL_MIFARE			0x80
++#define NCI_RF_INTERFACE_MIFARE			0x80
++
++static bool nci_supports_mifare_intf(struct nci_dev *ndev)
++{
++	int i;
++
++	for (i = 0; i < ndev->num_supported_rf_interfaces; i++) {
++		if (ndev->supported_rf_interfaces[i] == NCI_RF_INTERFACE_MIFARE)
++			return true;
++	}
++	return false;
++}
++
+ static void nci_init_complete_req(struct nci_dev *ndev, const void *opt)
+ {
+ 	struct nci_rf_disc_map_cmd cmd;
+@@ -203,6 +217,12 @@ static void nci_init_complete_req(struct nci_dev *ndev, const void *opt)
+ 				NCI_DISC_MAP_MODE_LISTEN;
+ 			cfg[*num].rf_interface = NCI_RF_INTERFACE_NFC_DEP;
+ 			(*num)++;
++		} else if (ndev->supported_rf_interfaces[i] ==
++			   NCI_RF_INTERFACE_MIFARE) {
++			cfg[*num].rf_protocol = NCI_RF_PROTOCOL_MIFARE;
++			cfg[*num].mode = NCI_DISC_MAP_MODE_POLL;
++			cfg[*num].rf_interface = NCI_RF_INTERFACE_MIFARE;
++			(*num)++;
+ 		}
+ 
+ 		if (*num == NCI_MAX_NUM_MAPPING_CONFIGS)
+@@ -321,6 +341,10 @@ static void nci_rf_discover_select_req(struct nci_dev *ndev, const void *opt)
+ 		cmd.rf_interface = NCI_RF_INTERFACE_NFC_DEP;
+ 		break;
+ 
++	case NCI_RF_PROTOCOL_MIFARE:
++		cmd.rf_interface = NCI_RF_INTERFACE_MIFARE;
++		break;
++
+ 	default:
+ 		cmd.rf_interface = NCI_RF_INTERFACE_FRAME;
+ 		break;
+@@ -945,7 +969,10 @@ static int nci_activate_target(struct nfc_dev *nfc_dev,
+ 		if (protocol == NFC_PROTO_JEWEL)
+ 			param.rf_protocol = NCI_RF_PROTOCOL_T1T;
+ 		else if (protocol == NFC_PROTO_MIFARE)
+-			param.rf_protocol = NCI_RF_PROTOCOL_T2T;
++			param.rf_protocol = ((target->sel_res & 0x08) &&
++					     nci_supports_mifare_intf(ndev)) ?
++					    NCI_RF_PROTOCOL_MIFARE :
++					    NCI_RF_PROTOCOL_T2T;
+ 		else if (protocol == NFC_PROTO_FELICA)
+ 			param.rf_protocol = NCI_RF_PROTOCOL_T3T;
+ 		else if (protocol == NFC_PROTO_ISO14443 ||
+diff --git a/net/nfc/nci/ntf.c b/net/nfc/nci/ntf.c
+index 6344386..523c059 100644
+--- a/net/nfc/nci/ntf.c
++++ b/net/nfc/nci/ntf.c
+@@ -844,6 +844,7 @@ static int nci_rf_intf_activated_ntf_packet(struct nci_dev *ndev,
+ 			break;
+ 
+ 		case NCI_RF_INTERFACE_FRAME:
++		case 0x80: /* NXP proprietary MIFARE Classic TagCmd interface */
+ 			/* no activation params */
+ 			break;
+ 
+-- 
+2.98.0
+

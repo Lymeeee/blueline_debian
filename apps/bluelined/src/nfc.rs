@@ -9,12 +9,34 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::power::{read_trimmed, write_state_file};
-use crate::protocol::{NfcState, NfcTag, SavedNfcCard};
+use crate::protocol::{MfcDump, MfcSector, NfcState, NfcTag, SavedNfcCard};
 use crate::torch_haptic::play_haptic;
 
 const NFC_STATE_FILE: &str = "/var/lib/blueline/nfc";
 const NFC_WALLET_FILE: &str = "/var/lib/blueline/nfc-wallet.json";
+const NFC_CUSTOM_KEYS_FILE: &str = "/var/lib/blueline/mfc-keys.txt";
 const MAX_HISTORY: usize = 20;
+
+const AF_NFC: libc::c_int = 39;
+const NFC_SOCKPROTO_RAW: libc::c_int = 0;
+const NFC_PROTO_MIFARE: u32 = 2;
+const NFC_ATTR_TARGET_INDEX: u16 = 4;
+
+// Standard public MIFARE Classic / NFC Forum specification keys
+const STANDARD_MFC_KEYS: &[[u8; 6]] = &[
+    [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], // Factory Default
+    [0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5], // MAD (MIFARE Application Directory)
+    [0xD3, 0xF7, 0xD3, 0xF7, 0xD3, 0xF7], // NFC Forum NDEF Public Key
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // Zero Default
+];
+
+#[repr(C)]
+struct SockAddrNfc {
+    sa_family: libc::sa_family_t,
+    dev_idx: u32,
+    target_idx: u32,
+    nfc_protocol: u32,
+}
 
 const SOL_NETLINK: libc::c_int = 270;
 const NETLINK_ADD_MEMBERSHIP: libc::c_int = 1;
@@ -330,6 +352,60 @@ impl NfcManager {
         if st.enabled && st.state == "tag" {
             st.state = "polling".to_owned();
         }
+    }
+
+    pub fn clear_mifare_dump(&self) {
+        self.state.lock().unwrap().mfc_dump = None;
+    }
+
+    pub fn start_mifare_read(&self) -> Result<(), String> {
+        {
+            let st = self.state.lock().unwrap();
+            if st.reading_mfc {
+                return Err("正在读取 MIFARE 扇区，请稍候".to_owned());
+            }
+        }
+        if self.state.lock().unwrap().emulating {
+            self.stop_emulate();
+        }
+        let was_enabled = self.state.lock().unwrap().enabled;
+        self.stop_worker();
+
+        {
+            let mut st = self.state.lock().unwrap();
+            st.reading_mfc = true;
+            st.state = "reading_mfc".to_owned();
+            st.mfc_dump = None;
+            st.error = None;
+        }
+
+        let state = Arc::clone(&self.state);
+        let stop = Arc::clone(&self.stop_flag);
+        stop.store(false, Ordering::SeqCst);
+
+        let handle = thread::Builder::new()
+            .name("nfc-mfc".to_owned())
+            .spawn(move || {
+                let dump = run_mifare_sector_read(&stop);
+                let ok_sectors = dump.unlocked_sectors;
+                {
+                    let mut st = state.lock().unwrap();
+                    st.reading_mfc = false;
+                    st.mfc_dump = Some(dump);
+                    st.enabled = was_enabled;
+                    st.state = if was_enabled { "polling" } else { "off" }.to_owned();
+                }
+                if ok_sectors > 0 {
+                    play_haptic("double");
+                }
+                if was_enabled && !stop.load(Ordering::Relaxed) {
+                    nfc_loop(state, stop);
+                }
+            })
+            .map_err(|e| format!("启动扇区读取线程失败: {e}"))?;
+
+        *self.worker.lock().unwrap() = Some(handle);
+        Ok(())
     }
 
     pub fn shutdown(&self) {
@@ -957,4 +1033,363 @@ fn nfc_loop(state: Arc<Mutex<NfcState>>, stop: Arc<AtomicBool>) {
 
     nl.stop_poll(dev_idx);
     nl.dev_down(dev_idx);
+}
+
+fn load_mfc_keys() -> Vec<[u8; 6]> {
+    let mut keys: Vec<[u8; 6]> = STANDARD_MFC_KEYS.to_vec();
+    if let Ok(text) = fs::read_to_string(NFC_CUSTOM_KEYS_FILE) {
+        for raw in text.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            let hex: String = line
+                .chars()
+                .filter(|c| *c != ':' && *c != '-' && !c.is_whitespace())
+                .collect();
+            if hex.len() != 12 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                continue;
+            }
+            let mut k = [0u8; 6];
+            for i in 0..6 {
+                if let Ok(b) = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16) {
+                    k[i] = b;
+                }
+            }
+            if !keys.contains(&k) {
+                keys.push(k);
+            }
+        }
+    }
+    keys
+}
+
+fn wait_for_mifare_target(
+    nl: &mut NfcNetlink,
+    dev_idx: u32,
+    stop: &AtomicBool,
+    timeout_ms: u64,
+) -> Result<(u32, HashMap<u16, Vec<u8>>), String> {
+    nl.stop_poll(dev_idx);
+    nl.start_poll(dev_idx, NFC_PROTO_MIFARE_MASK)?;
+
+    let mut buf = vec![0u8; 16384];
+    let loops = (timeout_ms / 250).max(1);
+    for _ in 0..loops {
+        if stop.load(Ordering::Relaxed) {
+            return Err("已取消读取".to_owned());
+        }
+        let mut pfd = libc::pollfd {
+            fd: nl.evt_sock.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&mut pfd, 1, 250) };
+        if ready <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+            continue;
+        }
+        let n = unsafe {
+            libc::recv(
+                nl.evt_sock.as_raw_fd(),
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+                0,
+            )
+        };
+        if n <= 0 {
+            continue;
+        }
+        let data = &buf[..n as usize];
+        let mut off = 0usize;
+        let mut found = false;
+        while off + 16 <= data.len() {
+            let nl_len = u32::from_le_bytes(data[off..off + 4].try_into().unwrap()) as usize;
+            let nl_type = u16::from_le_bytes(data[off + 4..off + 6].try_into().unwrap());
+            if nl_len < 16 || off + nl_len > data.len() {
+                break;
+            }
+            let msg = &data[off + 16..off + nl_len];
+            off += (nl_len + 3) & !3;
+            if nl_type == nl.family_id && !msg.is_empty() && msg[0] == NFC_EVENT_TARGETS_FOUND {
+                found = true;
+            }
+        }
+        if !found {
+            continue;
+        }
+        let targets = nl.get_targets(dev_idx)?;
+        if let Some(t) = targets.into_iter().next() {
+            let target_idx = t
+                .get(&NFC_ATTR_TARGET_INDEX)
+                .filter(|v| v.len() >= 4)
+                .map(|v| u32::from_le_bytes(v[0..4].try_into().unwrap()))
+                .unwrap_or(0);
+            return Ok((target_idx, t));
+        }
+    }
+    Err("等待贴卡超时（请将 MIFARE Classic 卡片紧贴手机背面再试）".to_owned())
+}
+
+fn connect_mifare_rawsock(dev_idx: u32, target_idx: u32) -> Result<OwnedFd, String> {
+    let fd = unsafe {
+        libc::socket(AF_NFC, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, NFC_SOCKPROTO_RAW)
+    };
+    if fd < 0 {
+        return Err(format!("创建 AF_NFC socket 失败: {}", std::io::Error::last_os_error()));
+    }
+    let tv = libc::timeval {
+        tv_sec: 1,
+        tv_usec: 500_000,
+    };
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&tv as *const libc::timeval).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+    let addr = SockAddrNfc {
+        sa_family: AF_NFC as libc::sa_family_t,
+        dev_idx,
+        target_idx,
+        nfc_protocol: NFC_PROTO_MIFARE,
+    };
+    let rc = unsafe {
+        libc::connect(
+            fd,
+            (&addr as *const SockAddrNfc).cast::<libc::sockaddr>(),
+            std::mem::size_of::<SockAddrNfc>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        unsafe { libc::close(fd) };
+        return Err(format!("激活 MIFARE 卡片失败: {err}"));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn mfc_xchg(fd: i32, tx: &[u8]) -> Result<Vec<u8>, i32> {
+    let sent = unsafe { libc::send(fd, tx.as_ptr().cast::<libc::c_void>(), tx.len(), 0) };
+    if sent < 0 {
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
+    }
+    let mut rx = [0u8; 64];
+    let n = unsafe { libc::recv(fd, rx.as_mut_ptr().cast::<libc::c_void>(), rx.len(), 0) };
+    if n <= 1 {
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
+    }
+    if rx[0] != 0 {
+        return Err(libc::EIO);
+    }
+    Ok(rx[1..n as usize].to_vec())
+}
+
+fn fmt_block_hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn run_mifare_sector_read(stop: &AtomicBool) -> MfcDump {
+    ensure_modules();
+    let mut nl = match NfcNetlink::connect() {
+        Ok(n) => n,
+        Err(e) => {
+            return MfcDump {
+                error: Some(e),
+                ..Default::default()
+            };
+        }
+    };
+    let devs = match nl.get_devices() {
+        Ok(d) if !d.is_empty() => d,
+        Ok(_) => {
+            return MfcDump {
+                error: Some("未检测到 NXP PN557 NFC 适配器".to_owned()),
+                ..Default::default()
+            };
+        }
+        Err(e) => {
+            return MfcDump {
+                error: Some(e),
+                ..Default::default()
+            };
+        }
+    };
+    let dev_idx = devs[0].0;
+    if let Err(e) = nl.dev_up(dev_idx) {
+        return MfcDump {
+            error: Some(e),
+            ..Default::default()
+        };
+    }
+
+    let (target_idx, target_attrs) = match wait_for_mifare_target(&mut nl, dev_idx, stop, 6000) {
+        Ok(t) => t,
+        Err(e) => {
+            nl.stop_poll(dev_idx);
+            nl.dev_down(dev_idx);
+            return MfcDump {
+                error: Some(e),
+                ..Default::default()
+            };
+        }
+    };
+
+    let tag = describe_target(&target_attrs);
+    let sak = target_attrs
+        .get(&NFC_ATTR_TARGET_SEL_RES)
+        .and_then(|v| v.first().copied())
+        .unwrap_or(0);
+
+    if (sak & 0x08) == 0 && sak != 0x09 {
+        nl.stop_poll(dev_idx);
+        nl.dev_down(dev_idx);
+        return MfcDump {
+            uid: tag.uid,
+            card_type: tag.card_type,
+            error: Some(format!(
+                "当前卡片 SAK=0x{sak:02X}，非 MIFARE Classic（M1）卡片"
+            )),
+            ..Default::default()
+        };
+    }
+
+    let total_sectors: u8 = match sak {
+        0x09 => 5,
+        0x18 => 40,
+        _ => 16,
+    };
+
+    let mut sock = match connect_mifare_rawsock(dev_idx, target_idx) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            nl.stop_poll(dev_idx);
+            nl.dev_down(dev_idx);
+            return MfcDump {
+                uid: tag.uid,
+                card_type: tag.card_type,
+                total_sectors,
+                error: Some(e),
+                ..Default::default()
+            };
+        }
+    };
+
+    let keys = load_mfc_keys();
+    let mut sectors = Vec::with_capacity(total_sectors as usize);
+    let mut unlocked_sectors: u8 = 0;
+    let mut need_reactivate = false;
+
+    for sec in 0..total_sectors {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut matched: Option<(&'static str, [u8; 6])> = None;
+
+        'key_loop: for key in &keys {
+            for (is_b, klabel) in [(false, "Key A"), (true, "Key B")] {
+                if stop.load(Ordering::Relaxed) {
+                    break 'key_loop;
+                }
+                if need_reactivate {
+                    sock.take();
+                    match wait_for_mifare_target(&mut nl, dev_idx, stop, 1500)
+                        .and_then(|(tidx, _)| connect_mifare_rawsock(dev_idx, tidx))
+                    {
+                        Ok(new_sock) => {
+                            sock = Some(new_sock);
+                            need_reactivate = false;
+                        }
+                        Err(_) => {
+                            nl.stop_poll(dev_idx);
+                            nl.dev_down(dev_idx);
+                            return MfcDump {
+                                uid: tag.uid,
+                                card_type: tag.card_type,
+                                total_sectors,
+                                unlocked_sectors,
+                                sectors,
+                                error: Some("读卡中途移开卡片，已保存已读取部分".to_owned()),
+                            };
+                        }
+                    }
+                }
+
+                let by_key: u8 = (if is_b { 0x80 } else { 0x00 }) | 0x10;
+                let mut auth_cmd = [0u8; 9];
+                auth_cmd[0] = 0x40; // NXP TagCmd eMfcAuthReq
+                auth_cmd[1] = sec;
+                auth_cmd[2] = by_key;
+                auth_cmd[3..9].copy_from_slice(key);
+
+                let fd = sock.as_ref().unwrap().as_raw_fd();
+                match mfc_xchg(fd, &auth_cmd) {
+                    Ok(rsp) if rsp.len() >= 2 && rsp[0] == 0x40 && rsp[1] == 0x00 => {
+                        matched = Some((klabel, *key));
+                        break 'key_loop;
+                    }
+                    Ok(_) | Err(_) => {
+                        // Failed Crypto1 auth halts MIFARE Classic cards; reactivate before next try
+                        need_reactivate = true;
+                    }
+                }
+            }
+        }
+
+        if let Some((ktype, key)) = matched {
+            unlocked_sectors = unlocked_sectors.saturating_add(1);
+            let first_blk: u8 = if sec < 32 {
+                sec * 4
+            } else {
+                128u8.saturating_add((sec - 32) * 16)
+            };
+            let blk_cnt: u8 = if sec < 32 { 4 } else { 16 };
+            let mut blocks = Vec::new();
+            let fd = sock.as_ref().unwrap().as_raw_fd();
+            for offset in 0..blk_cnt {
+                let blk = first_blk.saturating_add(offset);
+                let read_cmd = [0x10, 0x30, blk]; // NXP TagCmd eMfRawDataXchgHdr + eMifareRead16
+                match mfc_xchg(fd, &read_cmd) {
+                    Ok(rsp) if rsp.len() >= 18 && rsp[0] == 0x10 && rsp[17] == 0x00 => {
+                        blocks.push(format!("B{blk:03}: {}", fmt_block_hex(&rsp[1..17])));
+                    }
+                    _ => {
+                        blocks.push(format!("B{blk:03}: <读取失败>"));
+                        need_reactivate = true;
+                    }
+                }
+            }
+            sectors.push(MfcSector {
+                sector: sec,
+                unlocked: true,
+                key_type: Some(ktype.to_owned()),
+                key_hex: Some(hex_colon(&key)),
+                blocks,
+            });
+        } else {
+            sectors.push(MfcSector {
+                sector: sec,
+                unlocked: false,
+                key_type: None,
+                key_hex: None,
+                blocks: Vec::new(),
+            });
+        }
+    }
+
+    sock.take();
+    nl.stop_poll(dev_idx);
+    nl.dev_down(dev_idx);
+
+    MfcDump {
+        uid: tag.uid,
+        card_type: tag.card_type,
+        total_sectors,
+        unlocked_sectors,
+        sectors,
+        error: None,
+    }
 }

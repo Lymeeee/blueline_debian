@@ -131,6 +131,17 @@ impl DaemonCtx {
                 self.nfc.stop_emulate();
                 Response::ok_state(self.snapshot(), Some("已停止模拟卡（PN557 硬断电）".to_owned()))
             }
+            Request::ReadMifareSectors => match self.nfc.start_mifare_read() {
+                Ok(()) => Response::ok_state(
+                    self.snapshot(),
+                    Some("请将 MIFARE Classic 卡片贴紧手机背面，正在读取默认密钥扇区...".to_owned()),
+                ),
+                Err(e) => Response::err(e),
+            },
+            Request::ClearMifareDump => {
+                self.nfc.clear_mifare_dump();
+                Response::ok_state(self.snapshot(), Some("已清除扇区数据".to_owned()))
+            }
             Request::QueryTitanM => {
                 let info = titanm::query_titanm();
                 *self.last_titanm.lock().unwrap() = Some(info);
@@ -311,6 +322,7 @@ fn main() {
                     label: None,
                 },
             },
+            Some("mfc") => Request::ReadMifareSectors,
             _ => Request::State,
         },
         Some("gnss") | Some("gps") => match sub.get(1).map(String::as_str) {
