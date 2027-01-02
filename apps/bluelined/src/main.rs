@@ -8,6 +8,7 @@ mod spectral;
 mod titanm;
 mod torch_haptic;
 mod usb;
+mod wake_key;
 
 use std::ffi::CString;
 use std::fs;
@@ -223,9 +224,13 @@ fn run_daemon() -> i32 {
     let running_arc = Arc::new(AtomicBool::new(true));
     torch_haptic::init_haptics();
     power::spawn_charge_guard(Arc::clone(&running_arc));
+    let wake_key = wake_key::WakeKeyBridge::spawn(Arc::clone(&running_arc));
 
     let ctx = Arc::new(DaemonCtx {
-        autobrightness: autobrightness::AutoBrightnessManager::new(Arc::clone(&running_arc)),
+        autobrightness: autobrightness::AutoBrightnessManager::new(
+            Arc::clone(&running_arc),
+            wake_key.clone(),
+        ),
         gnss: gnss::GnssManager::new(),
         nfc: nfc::NfcManager::new(),
         last_titanm: Mutex::new(None),
@@ -263,6 +268,9 @@ fn run_daemon() -> i32 {
     }
 
     running_arc.store(false, Ordering::SeqCst);
+    if let Some(wk) = &wake_key {
+        wk.shutdown();
+    }
     ctx.nfc.shutdown();
     ctx.gnss.shutdown();
     let _ = fs::remove_file(SOCKET_PATH);

@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::power::{read_i64, read_trimmed, write_state_file};
+use crate::wake_key::WakeKeyBridge;
 
 const DBUS_SOCKET: &str = "/run/dbus/system_bus_socket";
 const BL_BRIGHTNESS: &str = "/sys/class/backlight/ae94000.dsi.0/brightness";
@@ -39,7 +40,7 @@ pub struct AutoBrightnessManager {
 }
 
 impl AutoBrightnessManager {
-    pub fn new(running: Arc<AtomicBool>) -> Self {
+    pub fn new(running: Arc<AtomicBool>, wake_key: Option<Arc<WakeKeyBridge>>) -> Self {
         let initial = read_saved_enabled();
         let mgr = Self {
             enabled: Arc::new(AtomicBool::new(initial)),
@@ -52,7 +53,7 @@ impl AutoBrightnessManager {
             let run = Arc::clone(&mgr.running);
             let _ = thread::Builder::new()
                 .name("autobrightness".to_owned())
-                .spawn(move || autobrightness_loop(enabled, dirty, run));
+                .spawn(move || autobrightness_loop(enabled, dirty, run, wake_key));
         }
         mgr
     }
@@ -535,6 +536,7 @@ fn autobrightness_loop(
     enabled: Arc<AtomicBool>,
     dirty: Arc<AtomicBool>,
     running: Arc<AtomicBool>,
+    wake_key: Option<Arc<WakeKeyBridge>>,
 ) {
     let mut ctrl = BrightnessController::new();
 
@@ -645,6 +647,9 @@ fn autobrightness_loop(
             if msg.interface == "org.freedesktop.login1.Manager" && msg.member == "PrepareForSleep" {
                 let going = msg.body.len() >= 4
                     && u32::from_le_bytes(msg.body[0..4].try_into().unwrap()) != 0;
+                if let Some(wk) = &wake_key {
+                    wk.on_prepare_for_sleep(going);
+                }
                 sleeping = going;
                 if going {
                     ctrl.pending_dim_since = None;

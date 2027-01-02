@@ -28,17 +28,20 @@ case "$1" in
     rm -f "$MARKER"
     [ -n "$UDC" ] && [ -w "$GADGET_UDC" ] || exit 0
     printf '%s\n' "$UDC" > "$GADGET_UDC" 2>/dev/null || true
+    # Bring up usb0 asynchronously so resume / PrepareForSleep(false) is never stalled up to 1s
     if command -v ip >/dev/null 2>&1; then
-      i=0
-      while [ "$i" -lt 10 ]; do
-        if ip link show usb0 >/dev/null 2>&1; then
-          ip addr replace 172.16.42.1/24 dev usb0 2>/dev/null || true
-          ip link set usb0 up 2>/dev/null || true
-          break
-        fi
-        sleep 0.1
-        i=$((i + 1))
-      done
+      (
+        i=0
+        while [ "$i" -lt 10 ]; do
+          if ip link show usb0 >/dev/null 2>&1; then
+            ip addr replace 172.16.42.1/24 dev usb0 2>/dev/null || true
+            ip link set usb0 up 2>/dev/null || true
+            break
+          fi
+          sleep 0.1
+          i=$((i + 1))
+        done
+      ) </dev/null >/dev/null 2>&1 &
     fi
     ;;
 esac
