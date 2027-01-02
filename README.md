@@ -10,20 +10,20 @@
 
 | 模块 | 状态 | 说明 |
 | --- | --- | --- |
-| **显示 & GPU** | ✅ 可用 | LG SW43408 OLED + Adreno 630；支持 DCI-P3 D65 EDID、出厂 ICC、DSI DSPP PQ LUT HDR 通路（`10→8` 抖动 + 1023 档 HBM）、60Hz 平滑背光渐变（补丁 `0023`）与事件驱动 SLPI 自动亮度服务（`blueline-autobrightness.service`）；`blueline-sched-tune.service` 为 `deniald` 开启 RT 调度与 GPU IRQ 绑核 |
+| **显示 & GPU** | ✅ 可用 | LG SW43408 OLED + Adreno 630；支持 DCI-P3 D65 EDID、出厂 ICC、DSI DSPP PQ LUT HDR 通路（`10→8` 抖动 + 1023 档 HBM）、60Hz 平滑背光渐变（补丁 `0023`）与 `bluelined` 原生 Rust 事件驱动自动亮度；`blueline-sched-tune.service` 为 `deniald` 开启 RT 调度与 GPU IRQ 绑核 |
 | **触控** | ✅ 可用 | `stmfts5`；补丁 `0017` 已在驱动内修复 `s2idle` 唤醒竞态并自动重试上电，`blueline-resume.sh` 仅保留失联兜底与 IRQ 绑核 |
-| **USB-C & 充电** | ✅ 可用 | PMI8998 Type-C / PD PHY，支持 DRP、USB 3.0 5Gbps、9V/18W USB-PD 快充；已修复 `pmi8998_fg` 电量计电流正负号；`blueline-power`（Pixel 3 控制中心）集成旁路/禁充、电量上限、HDR、自动亮度、手电筒、USB-C 多模式切换、GPS、NFC、Titan M 与光谱采样 |
+| **USB-C & 充电** | ✅ 可用 | PMI8998 Type-C / PD PHY，支持 DRP、USB 3.0 5Gbps、9V/18W USB-PD 快充；已修复 `pmi8998_fg` 电量计电流正负号；统一 Rust 守护 `bluelined` + 原生 GPUI **Pixel Manager** 集成旁路/禁充、电量上限、自动亮度、HDR、NFC 读卡、外设、Titan M、光谱仪与系统更新 |
 | **无线充电** | ✅ 可用 | `i2c10` 上的 `p9221` 驱动与 PMI8998 `DCIN` 通路（补丁 `0015`）已打通并随内核自动打包；支持 Qi BPP 5V/900mA 与 EPP 9V/1100mA、`dc-plugin` 状态上报及旁路供电联动 |
-| **USB 多功能 Gadget** | ✅ 可用 | 基于 ConfigFS 的多功能切换脚本（`ncm` 网卡 `172.16.42.1/24` / `storage` 启动盘 ISO / `hid` 键鼠 / `uvc` 摄像头 / `off`），可在控制中心一键切换；休眠未插线时由 `blueline-usb-sleep.sh` 自动解绑保休眠 |
+| **USB 多功能 Gadget** | ✅ 可用 | 基于 ConfigFS 的多功能切换（`ncm` 网卡 `172.16.42.1/24` / `storage` 启动盘 ISO 列表直选 / `hid` 键鼠 / `uvc` 摄像头 / `off`），通过 `bluelined` 在 Pixel Manager 内免 root 弹窗一键切换；休眠未插线时由 `blueline-usb-sleep.sh` 自动解绑保休眠 |
 | **Wi-Fi** | ✅ 可用 | `ath10k_snoc` (WCN3990)。`blueline-wifi-fix.service` 延迟加载避开 MPSS 启动竞态；补丁 `0024` 已修复断连/休眠期 `DISABLE_KEY` 3 秒 `-110` 超时拖慢进休眠的问题 |
-| **蜂窝 / GPS** | ✅ 可用 | Snapdragon X20；集成 `dmail` (phonewave, `qmap v5`)；新增按需启动的 QMI LOC 硬件 GPS 服务（`blueline-gnss.path/service`，关闭时零后台零功耗，开启后提供 NMEA `127.0.0.1:2948` 与实时星历状态） |
+| **蜂窝 / GPS** | ✅ 可用 | Snapdragon X20；集成 `dmail` (phonewave, `qmap v5`)；`bluelined` 内置按需 QMI LOC 硬件 GPS（关闭时零后台零功耗，开启后在 Pixel Manager 显示实时星历/坐标一键复制并提供 NMEA `127.0.0.1:2948`） |
 | **音频** | ✅ 可用 | WCD9340 + 双 CS35L36 立体声外放（顶部听筒微调平衡）+ 双麦立体声录音（底部 `DMIC4` + 顶部 `DMIC0`，另提供后置 `DMIC3`）+ PipeWire WebRTC 回声消除/降噪虚拟麦（`90-blueline-audio.conf`） |
 | **指纹** | ✅ 可用 | FPC1270，通过自建的 `qcom_qseecom_mobile.ko` + `tz-qsee-fingerprintd` 走 TrustZone（含 UFS RPMB listener 和 Keymaster4 HAT 鉴权） |
-| **线性马达** | ✅ 可用 | `i2c5` 上的 `cs40l20`，配 `blueline-haptic` 清脆短振辅助并在控制中心操作中集成细腻触感反馈 |
+| **线性马达** | ✅ 可用 | `i2c5` 上的 `cs40l20`，由 `bluelined` 提供清脆短振并可在 Pixel Manager 外设页直接测试多种触感波形 |
 | **相机 & 闪光灯** | ✅ 可用 | 后摄 IMX363（2016×1512 60fps binned 低果冻预览 + 12MP 全像素连拍）+ `lc898219xi` 闭环 VCM 连续对焦 + `lc898123f40` 纯陀螺仪 OIS（`STILL` 防果冻、关闭未校准 Shift）+ 60Hz Smith Predictor 平滑自动曝光 + 双前摄 IMX355（含 `ak7375` AF）+ PMI8998 双色温闪光灯/手电筒 |
-| **传感器 / SLPI** | ✅ 可用 | `hexagonrpcd` + `libssc` + `iio-sensor-proxy` 与 Phonewave `steinerd`（修复跳过 0 Hz SSC 档位、稳定 ≥20 Hz 连续采样）均已接通，加速度计/陀螺仪/磁力计/环境光/距离传感器工作正常；后置 **ST VD6281** 6 通道多光谱传感器（补丁 `0026`，IIO 按需单次采样 + 500ms 自动断电）可通过 `blueline-spectral` 或控制中心读取 R/G/B/IR/UV 与色温；SLPI 握持挤压 Active Edge（`max11261`）为保护 91%+ 深度休眠默认关闭，提供 `blueline-active-edge` 手动开关 |
-| **NFC** | ✅ 可用 | NXP PN557（`i2c3 @ 0x28`），启用 `CONFIG_NFC_DIGITAL` 并内置纯 Python Generic Netlink 按需读卡守护（`blueline-nfc.path/service`，关闭时硬件断电零功耗；开启后支持 ISO14443-A/B / MIFARE / FeliCa / ISO15693 读 UID + 线性马达双振反馈） |
-| **Titan M 安全芯片** | ✅ 可用 | Google Citadel（`spi4 @ 0`，补丁 `0025`），暴露 `/dev/citadel0`；内置纯 Python Nugget V1 客户端 `blueline-titanm`（查询固件版本、Chip ID、Board ID、唤醒/深睡统计）并接入控制中心 |
+| **传感器 / SLPI** | ✅ 可用 | `hexagonrpcd` + `libssc` + `iio-sensor-proxy` 与 Phonewave `steinerd`（修复跳过 0 Hz SSC 档位、稳定 ≥20 Hz 连续采样）均已接通，加速度计/陀螺仪/磁力计/环境光/距离传感器工作正常；后置 **ST VD6281** 6 通道多光谱传感器（补丁 `0026`，IIO 按需单次/连测采样 + 500ms 自动断电）在 Pixel Manager 展示色温与 6 通道柱状图；SLPI Active Edge（`max11261`）默认禁用保护深睡，可在 Pixel Manager 芯片页按需开关 |
+| **NFC** | ✅ 可用 | NXP PN557（`i2c3 @ 0x28`），启用 `CONFIG_NFC_DIGITAL`；`bluelined` 原生 Rust Linux Generic Netlink 读卡（不依赖 `neard`，关闭时硬断电零功耗），Pixel Manager 独立 **NFC** 页提供手机图形化读卡、卡片类型识别、一键复制 UID、刷卡历史记录与双振反馈 |
+| **Titan M 安全芯片** | ✅ 可用 | Google Citadel（`spi4 @ 0`，补丁 `0025`），暴露 `/dev/citadel0`；`bluelined` 原生 Rust Nugget V1 客户端按需读取固件版本、Chip ID、Board ID 与深睡统计并在 Pixel Manager 展示 |
 | **温控** | ✅ 可用 | 已补齐 6 路 PM8998 ADC 热敏分区（`xo` / `sdm-skin` / `quiet` / `pa` / `pmi` / `usbc`） |
 | **休眠 (`s2idle`)** | ✅ 可用 | 高通 PSCI 固件不提供 `deep` (S3)，系统走 `s2idle` + `CXSD`/`AOSD`。修完 UFS/GDSC/`clk-rpmh`/`MM1`/`ALC` 后，`7.43s` `s2idle` 实测 `qcom_stats` `cxsd` **91.8%**（`6.82s` / 24 次）、`aosd` **91.4%**（`6.79s` / 24 次），干净唤醒无看门狗 |
 | **USB-C 视频输出** | ❌ 硬件不支持 | Pixel 3 物理上未接通 DP Alt Mode，无法直接转接 HDMI/DP |
@@ -85,7 +85,7 @@ sudo mount -o ro /dev/disk/by-partlabel/modem_a /mnt/modem
 ## 目录速览
 
 * `kernel/`：内核构建脚本、`config-sdm845.aarch64`、`debian-blueline.fragment` 和 `patches/0001..0026`
-* `apps/`：原生 Denial GPUI 小工具源码（`blueline-power`、`blueline-ota`）
+* `apps/`：统一 Rust 硬件守护 `bluelined`、原生 GPUI 应用 **Pixel Manager**（`blueline-apps`，整合电源/NFC/外设/芯片/OTA）与离线充电界面 `blueline-charger`
 * `packaging/`：Denial/Phonewave 应用与 Droidloom 的 Debian 打包脚本及本地补丁
 * `rootfs/`：`build-rootfs.sh`、`pack-bootimg.sh`、`pack-overlay-deb.sh` 及 `overlay/`（systemd 服务、调度/IRQ 调优、sleep 钩子、UCM2、`/etc/braun` 相机配置、OTA apply 脚本）
 * `drivers/`：树外内核驱动（`cs40l20-blueline`、`p9221-blueline`）

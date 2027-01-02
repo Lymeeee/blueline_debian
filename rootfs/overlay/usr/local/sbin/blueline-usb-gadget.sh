@@ -14,6 +14,7 @@ STATE_FILE="/var/lib/blueline/usb-mode"
 DEFAULT_ISO="/var/lib/blueline/usb-iso.img"
 
 MODE="${1:-}"
+ISO_ARG="${2:-}"
 if [ -z "${MODE}" ]; then
   if [ -r "${STATE_FILE}" ]; then
     MODE="$(tr -d ' \t\r\n' < "${STATE_FILE}" | tr '[:upper:]' '[:lower:]')"
@@ -122,12 +123,16 @@ ln -sf functions/ncm.usb0 configs/c.1/
 case "${MODE}" in
   storage)
     ISO_PATH=""
-    for cand in /home/debian/USB-ISO/*.iso /home/debian/USB-ISO/*.img "${DEFAULT_ISO}"; do
-      if [ -f "${cand}" ]; then
-        ISO_PATH="${cand}"
-        break
-      fi
-    done
+    if [ -n "${ISO_ARG}" ] && [ -f "${ISO_ARG}" ]; then
+      ISO_PATH="${ISO_ARG}"
+    else
+      for cand in /home/debian/USB-ISO/*.iso /home/debian/USB-ISO/*.img "${DEFAULT_ISO}"; do
+        if [ -f "${cand}" ]; then
+          ISO_PATH="${cand}"
+          break
+        fi
+      done
+    fi
     mkdir -p functions/mass_storage.usb0
     echo 1 > functions/mass_storage.usb0/stall
     echo 1 > functions/mass_storage.usb0/lun.0/removable

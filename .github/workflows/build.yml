@@ -78,7 +78,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: blueline-cargo-apps-${{ env.DENIAL_APPS_REV }}-${{ hashFiles('apps/blueline-apps/Cargo.toml') }}
+          key: blueline-cargo-apps-${{ env.DENIAL_APPS_REV }}-${{ hashFiles('apps/blueline-apps/Cargo.toml', 'apps/bluelined/Cargo.toml') }}
           restore-keys: |
             blueline-cargo-apps-
 
@@ -139,6 +139,8 @@ jobs:
           APPS_VER="$(date -u +%Y.%m.%d)-${SHORT_SHA}"
 
           cargo build --release --manifest-path apps/blueline-apps/Cargo.toml
+          cargo test --manifest-path apps/bluelined/Cargo.toml
+          cargo build --release --manifest-path apps/bluelined/Cargo.toml
           cargo test --manifest-path apps/blueline-charger/Cargo.toml
           cargo build --release --manifest-path apps/blueline-charger/Cargo.toml
           cargo build --release --locked --manifest-path work/denial-src/denial-apps/Cargo.toml \
@@ -160,7 +162,8 @@ jobs:
             out/denial-apps \
             work/denial-src \
             apps/blueline-apps/target/release/blueline-apps \
-            apps/blueline-charger/target/release/blueline-charger
+            apps/blueline-charger/target/release/blueline-charger \
+            apps/bluelined/target/release/bluelined
 
       - name: Upload denial-apps .deb artifact
         uses: actions/upload-artifact@v4

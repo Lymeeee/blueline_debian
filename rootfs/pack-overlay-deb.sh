@@ -32,14 +32,7 @@ rm -f "${PKG_DIR}/usr/lib/dmail/modem-setup"
 rmdir "${PKG_DIR}/usr/lib/dmail" 2>/dev/null || true
 
 chmod 755 \
-  "${PKG_DIR}/usr/local/bin/blueline-haptic" \
-  "${PKG_DIR}/usr/local/bin/blueline-spectral" \
-  "${PKG_DIR}/usr/local/bin/blueline-titanm" \
-  "${PKG_DIR}/usr/local/sbin/blueline-active-edge" \
-  "${PKG_DIR}/usr/local/sbin/blueline-autobrightness.py" \
   "${PKG_DIR}/usr/local/sbin/blueline-color-init.sh" \
-  "${PKG_DIR}/usr/local/sbin/blueline-gnss.py" \
-  "${PKG_DIR}/usr/local/sbin/blueline-nfc.py" \
   "${PKG_DIR}/usr/local/sbin/blueline-ota-apply" \
   "${PKG_DIR}/usr/local/sbin/blueline-sched-tune.sh" \
   "${PKG_DIR}/usr/local/sbin/blueline-usb-gadget.sh" \
@@ -92,19 +85,20 @@ if [ -d /run/systemd/system ]; then
   udevadm control --reload-rules 2>/dev/null || true
   udevadm trigger --subsystem-match=leds 2>/dev/null || true
   udevadm trigger --subsystem-match=citadel 2>/dev/null || true
+  # Replace legacy split daemons with unified bluelined.service
+  for legacy in blueline-charge-guard.service blueline-autobrightness.service blueline-gnss.path blueline-gnss.service blueline-nfc.path blueline-nfc.service; do
+    systemctl disable --now "${legacy}" 2>/dev/null || true
+  done
   systemctl try-restart braun.service || true
   systemctl enable blueline-usb-gadget.service || true
   systemctl enable blueline-camera-fix.service || true
   systemctl enable blueline-wifi-fix.service || true
   systemctl enable blueline-sched-tune.service || true
-  systemctl enable blueline-charge-guard.service || true
-  systemctl enable --now blueline-autobrightness.service || true
-  systemctl enable --now blueline-gnss.path || true
-  systemctl enable --now blueline-nfc.path || true
   sysctl -p /etc/sysctl.d/90-blueline-sched.conf 2>/dev/null || true
   systemctl restart blueline-sched-tune.service || true
-  if [ -x /usr/libexec/blueline-charger ]; then
-    systemctl try-restart blueline-charge-guard.service || systemctl start blueline-charge-guard.service || true
+  if [ -x /usr/libexec/bluelined ]; then
+    systemctl enable bluelined.service || true
+    systemctl try-restart bluelined.service || systemctl start bluelined.service || true
   fi
 fi
 /usr/local/sbin/blueline-color-init.sh || true

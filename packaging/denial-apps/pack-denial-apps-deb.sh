@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [ "$#" -lt 4 ] || [ "$#" -gt 5 ]; then
-  echo "Usage: $0 <version> <out_dir> <denial_src_dir> <blueline_apps_bin> [blueline_charger_bin]" >&2
+if [ "$#" -lt 4 ] || [ "$#" -gt 6 ]; then
+  echo "Usage: $0 <version> <out_dir> <denial_src_dir> <blueline_apps_bin> [blueline_charger_bin] [bluelined_bin]" >&2
   exit 1
 fi
 
@@ -11,6 +11,7 @@ OUT_DIR="$2"
 DENIAL_SRC_DIR="$3"
 BLUELINE_APPS_BIN="$4"
 BLUELINE_CHARGER_BIN="${5:-}"
+BLUELINED_BIN="${6:-}"
 
 DENIAL_APPS_DIR="${DENIAL_SRC_DIR}/denial-apps"
 PHONEWAVE_DIR="${DENIAL_SRC_DIR}/phonewave"
@@ -34,12 +35,17 @@ mkdir -p "${PKG_DIR}/DEBIAN" \
   "${PKG_DIR}/usr/lib/systemd/user/graphical-session.target.wants" \
   "${PKG_DIR}/usr/lib/systemd/user/default.target.wants"
 
-# 1. Blueline native GPUI multi-call binary (power + ota) and lightweight offline charger/guard
+# 1. Pixel Manager native GPUI binary, unified bluelined hardware daemon, and offline charger
 install -m 0755 "${BLUELINE_APPS_BIN}" "${PKG_DIR}/usr/lib/denial-apps/blueline-apps"
+ln -sf /usr/lib/denial-apps/blueline-apps "${PKG_DIR}/usr/local/bin/pixel-manager"
 ln -sf /usr/lib/denial-apps/blueline-apps "${PKG_DIR}/usr/local/bin/blueline-power"
 ln -sf /usr/lib/denial-apps/blueline-apps "${PKG_DIR}/usr/local/bin/blueline-ota"
 if [ -n "${BLUELINE_CHARGER_BIN}" ] && [ -f "${BLUELINE_CHARGER_BIN}" ]; then
   install -m 0755 "${BLUELINE_CHARGER_BIN}" "${PKG_DIR}/usr/libexec/blueline-charger"
+fi
+if [ -n "${BLUELINED_BIN}" ] && [ -f "${BLUELINED_BIN}" ]; then
+  install -m 0755 "${BLUELINED_BIN}" "${PKG_DIR}/usr/libexec/bluelined"
+  ln -sf /usr/libexec/bluelined "${PKG_DIR}/usr/local/bin/bluelinectl"
 fi
 
 # 2. Upstream Denial phone apps (calls, camera, messages, messages-notifier, sensors)
@@ -139,9 +145,13 @@ if [ -d /run/systemd/system ]; then
     systemctl enable "${unit}" || true
     systemctl try-restart "${unit}" || systemctl start "${unit}" || true
   done
-  if [ -f /usr/lib/systemd/system/blueline-charge-guard.service ]; then
-    systemctl enable blueline-charge-guard.service || true
-    systemctl try-restart blueline-charge-guard.service || systemctl start blueline-charge-guard.service || true
+  # Replace legacy split daemons with unified bluelined.service
+  for legacy in blueline-charge-guard.service blueline-autobrightness.service blueline-gnss.path blueline-gnss.service blueline-nfc.path blueline-nfc.service; do
+    systemctl disable --now "${legacy}" 2>/dev/null || true
+  done
+  if [ -f /etc/systemd/system/bluelined.service ]; then
+    systemctl enable bluelined.service || true
+    systemctl try-restart bluelined.service || systemctl start bluelined.service || true
   fi
 else
   systemctl disable ModemManager.service 2>/dev/null || true

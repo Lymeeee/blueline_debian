@@ -1,0 +1,13 @@
+[Unit]
+Description=Pixel 3 (blueline) Unified Hardware Management Daemon
+After=dbus.service systemd-udev-settle.service
+Wants=dbus.service
+
+[Service]
+Type=simple
+ExecStart=/usr/libexec/bluelined --daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

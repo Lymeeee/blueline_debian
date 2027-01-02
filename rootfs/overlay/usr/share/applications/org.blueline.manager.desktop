@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Pixel Manager
+Name[zh_CN]=Pixel Manager
+Comment=管理 Pixel 3 电源旁路、NFC 读卡、外设、Titan M、光谱仪与系统更新
+Exec=/usr/local/bin/pixel-manager
+Icon=preferences-system
+Terminal=false
+Categories=Settings;HardwareSettings;
+StartupNotify=true

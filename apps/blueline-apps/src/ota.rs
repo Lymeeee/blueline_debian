@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use denial_look::{Look, SettingsWatch};
+use denial_look::{INSET, Look, SettingsWatch};
 use denial_look_gpui::{Icon, island, solid};
 use gpui::{
     AnyElement, AsyncApp, ClickEvent, Context, FocusHandle, Focusable, Font, FontWeight,
@@ -554,15 +554,29 @@ pub struct OtaView {
     snap: OtaSnapshot,
     cancel: Arc<AtomicBool>,
     confirm_reboot: bool,
+    embedded: bool,
+    checked_once: bool,
     notice: Option<Notice>,
     notice_gen: u64,
 }
 
 impl OtaView {
-    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+    #[allow(dead_code)]
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_inner(window, cx, false)
+    }
+
+    pub fn new_embedded(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::new_inner(window, cx, true)
+    }
+
+    fn new_inner(_window: &mut Window, cx: &mut Context<Self>, embedded: bool) -> Self {
         let look = Look::load();
         let font = gpui::font(look.font_family(&cx.text_system().all_font_names()));
-        let initial = OtaSnapshot::default();
+        let mut initial = OtaSnapshot::default();
+        if embedded {
+            initial.detail = "点击下方「检查更新」或切入本页自动获取最新 OTA 清单。".to_owned();
+        }
         let state = Arc::new(Mutex::new(initial.clone()));
         let mut view = Self {
             look,
@@ -573,6 +587,8 @@ impl OtaView {
             snap: initial,
             cancel: Arc::new(AtomicBool::new(false)),
             confirm_reboot: false,
+            embedded,
+            checked_once: false,
             notice: None,
             notice_gen: 0,
         };
@@ -625,8 +641,18 @@ impl OtaView {
         })
         .detach();
 
-        view.start_check(cx);
+        if !embedded {
+            view.checked_once = true;
+            view.start_check(cx);
+        }
         view
+    }
+
+    pub fn ensure_checked(&mut self, cx: &mut Context<Self>) {
+        if !self.checked_once {
+            self.checked_once = true;
+            self.start_check(cx);
+        }
     }
 
     fn show_notice(&mut self, text: String, error: bool, cx: &mut Context<Self>) {
@@ -980,7 +1006,7 @@ impl Render for OtaView {
             }
         }
 
-        let actions: Vec<AnyElement> = match snap.phase {
+        let mut actions: Vec<AnyElement> = match snap.phase {
             OtaPhase::Available => vec![action_button(
                 look,
                 "btn-install",
@@ -1074,6 +1100,21 @@ impl Render for OtaView {
             OtaPhase::Idle | OtaPhase::Checking | OtaPhase::Applying => Vec::new(),
         };
 
+        if self.embedded && !busy && snap.phase != OtaPhase::Success {
+            actions.push(action_button(
+                look,
+                "btn-check-embedded",
+                "检查更新",
+                ButtonFill::Control,
+                true,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.checked_once = true;
+                    this.start_check(cx);
+                }),
+            ));
+        }
+
         if !actions.is_empty() {
             status_island = status_island.child(div().flex().gap(px(10.)).children(actions));
         }
@@ -1114,6 +1155,14 @@ impl Render for OtaView {
                     .child(m.changelog.trim().to_owned())
                     .into_any_element(),
             );
+        }
+
+        if self.embedded {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(INSET))
+                .children(body);
         }
 
         root_shell(
