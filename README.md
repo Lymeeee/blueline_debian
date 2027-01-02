@@ -10,17 +10,17 @@
 
 | 模块 | 状态 | 说明 |
 | --- | --- | --- |
-| **显示 & GPU** | ✅ 可用 | LG SW43408 OLED + Adreno 630；支持 DCI-P3 D65 EDID、出厂 ICC、DSI DSPP PQ LUT HDR 通路（`10→8` 抖动 + 1023 档 HBM，可通过 `blueline-power` 开关 HDR）；`blueline-sched-tune.service` 为 `deniald` 开启 RT 调度、提高 RT `uclamp_min=512` 并将 GPU IRQ 绑至 Gold 大核 |
-| **触控** | ✅ 可用 | `stmfts5`；`s2idle` 唤醒后偶发失灵，通过 `blueline-resume.sh` 自动重载模块并重新将 `stmfts_irq` 绑定到 Gold 大核恢复 |
-| **USB-C & 充电** | ✅ 可用 | PMI8998 Type-C / PD PHY，支持 DRP、USB 3.0 5Gbps、9V/18W USB-PD 快充；已修复 `pmi8998_fg` 电量计电流正负号与初始化状态；附带原生 Denial GPUI 版 `blueline-power` 控制旁路供电/禁充与 HDR |
-| **无线充电** | ✅ 可用 | `i2c10` 上的 `p9221` 驱动与 PMI8998 `DCIN` 通路（补丁 `0015`）已打通并随内核自动打包；修复电平中断风暴与遗留 WiPower 模式锁死，支持 Qi BPP 5V/900mA 与 EPP 9V/1100mA、`dc-plugin` 状态上报及旁路供电联动（三星无线反充实测输入 5.0V/874mA ≈ 4.38W，净入电池 +2.87W，中断零风暴） |
-| **USB 网卡救急** | ✅ 可用 | 开机虚拟 USB NCM 网卡（手机端 `172.16.42.1/24`）；休眠时若未插线会由 `blueline-usb-sleep.sh` 自动解绑以便控制器挂起 |
-| **Wi-Fi** | ✅ 可用 | `ath10k_snoc` (WCN3990)。为避开和 MPSS 启动抢跑导致 XPU 报错，改为 `blueline-wifi-fix.service` 延迟加载。已知休眠断连时卸载 peer 密钥会超时 `-110`（拖慢进休眠约 3 秒，不影响收发和唤醒） |
-| **蜂窝 / 基带** | ✅ 可用 | Snapdragon X20；集成 `dmail` (phonewave, `qmap v5`)，已排序在 `blueline-wifi-fix.service` 之后避免拖崩 MPSS |
-| **音频** | ✅ 可用 | WCD9340 + 双 CS35L36 立体声外放（带 ALSA UCM2 配置）以及 DMIC0/3/4 录音；`extclk` 改用 active-only 的 `RPMH_LN_BB_CLK3_A`（配合 `0012` 补丁清零休眠态），且 `HiFi.conf` 在 `SectionVerb` 开启 `AIF1_CAP Mixer SLIM TX0` 避免开机丢失 `HiFi` profile |
+| **显示 & GPU** | ✅ 可用 | LG SW43408 OLED + Adreno 630；支持 DCI-P3 D65 EDID、出厂 ICC、DSI DSPP PQ LUT HDR 通路（`10→8` 抖动 + 1023 档 HBM）、60Hz 平滑背光渐变（补丁 `0023`）与事件驱动 SLPI 自动亮度服务（`blueline-autobrightness.service`）；`blueline-sched-tune.service` 为 `deniald` 开启 RT 调度与 GPU IRQ 绑核 |
+| **触控** | ✅ 可用 | `stmfts5`；补丁 `0017` 已在驱动内修复 `s2idle` 唤醒竞态并自动重试上电，`blueline-resume.sh` 仅保留失联兜底与 IRQ 绑核 |
+| **USB-C & 充电** | ✅ 可用 | PMI8998 Type-C / PD PHY，支持 DRP、USB 3.0 5Gbps、9V/18W USB-PD 快充；已修复 `pmi8998_fg` 电量计电流正负号；`blueline-power`（Pixel 3 控制中心）集成旁路/禁充、电量上限、HDR、自动亮度、手电筒、USB-C 多模式切换与 GPS |
+| **无线充电** | ✅ 可用 | `i2c10` 上的 `p9221` 驱动与 PMI8998 `DCIN` 通路（补丁 `0015`）已打通并随内核自动打包；支持 Qi BPP 5V/900mA 与 EPP 9V/1100mA、`dc-plugin` 状态上报及旁路供电联动 |
+| **USB 多功能 Gadget** | ✅ 可用 | 基于 ConfigFS 的多功能切换脚本（`ncm` 网卡 `172.16.42.1/24` / `storage` 启动盘 ISO / `hid` 键鼠 / `uvc` 摄像头 / `off`），可在控制中心一键切换；休眠未插线时由 `blueline-usb-sleep.sh` 自动解绑保休眠 |
+| **Wi-Fi** | ✅ 可用 | `ath10k_snoc` (WCN3990)。`blueline-wifi-fix.service` 延迟加载避开 MPSS 启动竞态；补丁 `0024` 已修复断连/休眠期 `DISABLE_KEY` 3 秒 `-110` 超时拖慢进休眠的问题 |
+| **蜂窝 / GPS** | ✅ 可用 | Snapdragon X20；集成 `dmail` (phonewave, `qmap v5`)；新增按需启动的 QMI LOC 硬件 GPS 服务（`blueline-gnss.path/service`，关闭时零后台零功耗，开启后提供 NMEA `127.0.0.1:2948` 与实时星历状态） |
+| **音频** | ✅ 可用 | WCD9340 + 双 CS35L36 立体声外放（顶部听筒微调平衡）+ 双麦立体声录音（底部 `DMIC4` + 顶部 `DMIC0`，另提供后置 `DMIC3`）+ PipeWire WebRTC 回声消除/降噪虚拟麦（`90-blueline-audio.conf`） |
 | **指纹** | ✅ 可用 | FPC1270，通过自建的 `qcom_qseecom_mobile.ko` + `tz-qsee-fingerprintd` 走 TrustZone（含 UFS RPMB listener 和 Keymaster4 HAT 鉴权） |
-| **线性马达** | ✅ 可用 | `i2c5` 上的 `cs40l20` |
-| **相机** | ✅ 可用 | 后摄 IMX363 + 双前摄 IMX355；开机由 `blueline-camera-fix.service` 重新 bind 避开 `MCLK2` 时序问题；通过补丁 `0016` 接入 `lc898219xi` 闭环 VCM 驱动支持后摄自动对焦；集成 `braun`（含连续自动对焦 CAF、启动/开流清零传感器 `HFLIP`/`VFLIP` 以与 `libcamera` 及上游 `rotation = <90>` 对齐避免倒置与 `-EPIPE`，以及 `/etc/braun/*.toml` 双前摄 `1.0x`/`0.7x` 角色配置）与原生 GPUI 相机应用，`libcamera` 同样可用 |
+| **线性马达** | ✅ 可用 | `i2c5` 上的 `cs40l20`，配 `blueline-haptic` 清脆短振辅助并在控制中心操作中集成细腻触感反馈 |
+| **相机 & 闪光灯** | ✅ 可用 | 后摄 IMX363（2016×1512 60fps binned 低果冻预览 + 12MP 全像素连拍）+ `lc898219xi` 闭环 VCM 连续对焦 + `lc898123f40` 纯陀螺仪 OIS（`STILL` 防果冻、关闭未校准 Shift）+ 60Hz Smith Predictor 平滑自动曝光 + 双前摄 IMX355（含 `ak7375` AF）+ PMI8998 双色温闪光灯/手电筒 |
 | **传感器 / SLPI** | ✅ 可用 | `hexagonrpcd` + `libssc` + `iio-sensor-proxy` 与 Phonewave `steinerd`（修复跳过 0 Hz SSC 档位、稳定 ≥20 Hz 连续采样）均已接通，加速度计/陀螺仪/磁力计/环境光/距离传感器工作正常；移掉无关传感器配置（`touch_gesture`/`max11261`/`sx932x`/`camera_vsync`）后 SLPI 深度睡眠恢复正常（~0.13 Hz / ~100%） |
 | **温控** | ✅ 可用 | 已补齐 6 路 PM8998 ADC 热敏分区（`xo` / `sdm-skin` / `quiet` / `pa` / `pmi` / `usbc`） |
 | **休眠 (`s2idle`)** | ✅ 可用 | 高通 PSCI 固件不提供 `deep` (S3)，系统走 `s2idle` + `CXSD`/`AOSD`。修完 UFS/GDSC/`clk-rpmh`/`MM1`/`ALC` 后，`7.43s` `s2idle` 实测 `qcom_stats` `cxsd` **91.8%**（`6.82s` / 24 次）、`aosd` **91.4%**（`6.79s` / 24 次），干净唤醒无看门狗 |

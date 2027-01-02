@@ -22,9 +22,156 @@ const CHARGE_BEHAVIOUR_PATH: &str = "/sys/class/power_supply/pmi8998-charger/cha
 const STATE_DIR: &str = "/var/lib/blueline";
 const CHARGE_LIMIT_FILE: &str = "/var/lib/blueline/charge-limit";
 const CHARGE_MODE_FILE: &str = "/var/lib/blueline/charge-mode";
+const AUTO_BL_FILE: &str = "/var/lib/blueline/auto-brightness";
+const USB_MODE_FILE: &str = "/var/lib/blueline/usb-mode";
+const GNSS_STATE_FILE: &str = "/var/lib/blueline/gnss";
+const GNSS_STATUS_FILE: &str = "/run/blueline-gnss.status";
+const HAPTIC_DURATION_PATH: &str = "/sys/class/leds/vibrator/duration";
+const HAPTIC_ACTIVATE_PATH: &str = "/sys/class/leds/vibrator/activate";
 const HDR_OUTPUT: &str = "DSI-1";
 const HDR_WHITE_NITS: &str = "180";
 const HDR_PRIMARIES: &str = "bt2020";
+
+#[derive(serde::Deserialize)]
+struct GnssStatus {
+    state: String,
+    lat: Option<f64>,
+    lon: Option<f64>,
+    alt: Option<f64>,
+    sats: Option<u32>,
+}
+
+fn haptic_click() {
+    let _ = fs::write(HAPTIC_DURATION_PATH, "13\n");
+    let _ = fs::write(HAPTIC_ACTIVATE_PATH, "1\n");
+}
+
+fn find_flash_leds() -> Vec<(PathBuf, u32)> {
+    let mut leds = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/class/leds") else {
+        return leds;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if !name.contains(":flash") && !name.contains(":torch") {
+            continue;
+        }
+        let dir = entry.path();
+        let brightness = dir.join("brightness");
+        if !brightness.exists() {
+            continue;
+        }
+        let max = read_i64(dir.join("max_brightness"), 255).max(1) as u32;
+        leds.push((brightness, max));
+    }
+    leds.sort_by(|a, b| a.0.cmp(&b.0));
+    leds
+}
+
+/// 0 = off, 1 = low (~25%), 2 = high (~55% safe continuous torch)
+fn read_torch_level() -> u8 {
+    let leds = find_flash_leds();
+    let Some((path, max)) = leds.first() else {
+        return 0;
+    };
+    let cur = read_i64(path, 0).max(0) as u32;
+    if cur == 0 {
+        0
+    } else if cur * 100 <= (*max) * 35 {
+        1
+    } else {
+        2
+    }
+}
+
+fn write_torch_level(level: u8) -> Result<(), String> {
+    let leds = find_flash_leds();
+    if leds.is_empty() {
+        return Err("未检测到闪光灯节点".to_owned());
+    }
+    for (path, max) in leds {
+        let val = match level {
+            0 => 0,
+            1 => ((max as f32 * 0.25).round() as u32).max(1),
+            _ => ((max as f32 * 0.55).round() as u32).max(1),
+        };
+        fs::write(&path, format!("{val}\n")).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn read_auto_brightness() -> bool {
+    let raw = read_text(AUTO_BL_FILE).to_ascii_lowercase();
+    if raw.is_empty() {
+        return true;
+    }
+    !matches!(raw.as_str(), "0" | "off" | "false" | "disabled")
+}
+
+fn write_auto_brightness(enabled: bool) -> Result<(), String> {
+    write_state_file(AUTO_BL_FILE, if enabled { "on" } else { "off" })
+}
+
+fn read_usb_mode() -> String {
+    let raw = read_text(USB_MODE_FILE).to_ascii_lowercase();
+    match raw.as_str() {
+        "ncm" | "storage" | "hid" | "uvc" | "off" => raw,
+        _ => "ncm".to_owned(),
+    }
+}
+
+fn write_usb_mode(mode: &str) -> Result<(), String> {
+    let out = Command::new("pkexec")
+        .args(["/usr/local/sbin/blueline-usb-gadget.sh", mode])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        if stderr.is_empty() {
+            Err(format!("exit {}", out.status))
+        } else {
+            Err(stderr)
+        }
+    }
+}
+
+fn read_gnss_enabled() -> bool {
+    matches!(
+        read_text(GNSS_STATE_FILE).to_ascii_lowercase().as_str(),
+        "1" | "on" | "true" | "enabled"
+    )
+}
+
+fn write_gnss_enabled(enabled: bool) -> Result<(), String> {
+    write_state_file(GNSS_STATE_FILE, if enabled { "on" } else { "off" })
+}
+
+fn read_gnss_summary(enabled: bool) -> String {
+    if !enabled {
+        return "已关闭（不占用基带休眠功耗）".to_owned();
+    }
+    let raw = read_text(GNSS_STATUS_FILE);
+    let Ok(st) = serde_json::from_str::<GnssStatus>(&raw) else {
+        return "正在启动 QMI LOC 搜星...".to_owned();
+    };
+    let sats = st.sats.unwrap_or(0);
+    match st.state.as_str() {
+        "fix" => {
+            let lat = st.lat.unwrap_or(0.0);
+            let lon = st.lon.unwrap_or(0.0);
+            if let Some(alt) = st.alt {
+                format!("已定位 {lat:.4}, {lon:.4} · 海拔 {alt:.0}m · {sats} 颗星")
+            } else {
+                format!("已定位 {lat:.4}, {lon:.4} · {sats} 颗星")
+            }
+        }
+        "searching" | "retrying" => format!("搜星中（当前可见 {sats} 颗星）· NMEA 127.0.0.1:2948"),
+        "error" => "QMI LOC 启动失败（确认基带在线）".to_owned(),
+        _ => "待启动...".to_owned(),
+    }
+}
 
 #[derive(Default, Clone)]
 struct PowerMetrics {
@@ -235,6 +382,11 @@ pub struct PowerView {
     tcpm_dir: Option<PathBuf>,
     limit_pct: i32,
     hdr_enabled: Option<bool>,
+    torch_level: u8,
+    auto_brightness: bool,
+    usb_mode: String,
+    gnss_enabled: bool,
+    gnss_summary: String,
     metrics: PowerMetrics,
     notice: Option<Notice>,
     notice_gen: u64,
@@ -252,20 +404,40 @@ impl PowerView {
             tcpm_dir: None,
             limit_pct: 0,
             hdr_enabled: None,
+            torch_level: 0,
+            auto_brightness: true,
+            usb_mode: "ncm".to_owned(),
+            gnss_enabled: false,
+            gnss_summary: "已关闭（不占用基带休眠功耗）".to_owned(),
             metrics: PowerMetrics::default(),
             notice: None,
             notice_gen: 0,
         };
 
-        // Initial asynchronous load of sysfs power metrics, persisted limit, and HDR status
+        // Initial asynchronous load of sysfs power metrics, persisted states, and HDR status
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
-            let (tcpm_dir, saved_limit, metrics, hdr_enabled) = cx
+            let (
+                tcpm_dir,
+                saved_limit,
+                metrics,
+                hdr_enabled,
+                torch_level,
+                auto_brightness,
+                usb_mode,
+                gnss_enabled,
+                gnss_summary,
+            ) = cx
                 .background_spawn(async {
                     let mut tcpm = find_tcpm_dir();
                     let lim = read_saved_limit();
                     let m = collect_metrics(&mut tcpm, lim);
                     let hdr = read_hdr_enabled();
-                    (tcpm, lim, m, hdr)
+                    let torch = read_torch_level();
+                    let abl = read_auto_brightness();
+                    let usb = read_usb_mode();
+                    let gnss = read_gnss_enabled();
+                    let gnss_text = read_gnss_summary(gnss);
+                    (tcpm, lim, m, hdr, torch, abl, usb, gnss, gnss_text)
                 })
                 .await;
             let _ = this.update(cx, |v, cx| {
@@ -273,6 +445,11 @@ impl PowerView {
                 v.limit_pct = saved_limit;
                 v.metrics = metrics;
                 v.hdr_enabled = hdr_enabled;
+                v.torch_level = torch_level;
+                v.auto_brightness = auto_brightness;
+                v.usb_mode = usb_mode;
+                v.gnss_enabled = gnss_enabled;
+                v.gnss_summary = gnss_summary;
                 cx.notify();
             });
         })
@@ -308,21 +485,25 @@ impl PowerView {
                 cx.background_executor()
                     .timer(Duration::from_secs(1))
                     .await;
-                let Ok((mut tcpm_dir, limit_pct)) =
-                    this.update(cx, |v, _| (v.tcpm_dir.clone(), v.limit_pct))
+                let Ok((mut tcpm_dir, limit_pct, gnss_enabled)) =
+                    this.update(cx, |v, _| (v.tcpm_dir.clone(), v.limit_pct, v.gnss_enabled))
                 else {
                     return;
                 };
-                let (tcpm_dir, metrics) = cx
+                let (tcpm_dir, metrics, torch_level, gnss_summary) = cx
                     .background_spawn(async move {
                         let m = collect_metrics(&mut tcpm_dir, limit_pct);
-                        (tcpm_dir, m)
+                        let torch = read_torch_level();
+                        let gnss_text = read_gnss_summary(gnss_enabled);
+                        (tcpm_dir, m, torch, gnss_text)
                     })
                     .await;
                 if this
                     .update(cx, |v, cx| {
                         v.tcpm_dir = tcpm_dir;
                         v.metrics = metrics;
+                        v.torch_level = torch_level;
+                        v.gnss_summary = gnss_summary;
                         cx.notify();
                     })
                     .is_err()
@@ -357,6 +538,7 @@ impl PowerView {
     }
 
     fn set_mode(&mut self, mode: &str, label: &str, cx: &mut Context<Self>) {
+        haptic_click();
         match write_mode(mode) {
             Ok(()) => {
                 self.metrics.mode = mode.to_owned();
@@ -369,6 +551,7 @@ impl PowerView {
     }
 
     fn set_hdr(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        haptic_click();
         cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let res = cx
                 .background_spawn(async move { write_hdr_enabled(enabled) })
@@ -389,6 +572,80 @@ impl PowerView {
             });
         })
         .detach();
+    }
+
+    fn set_torch(&mut self, level: u8, cx: &mut Context<Self>) {
+        haptic_click();
+        match write_torch_level(level) {
+            Ok(()) => {
+                self.torch_level = level;
+                let msg = match level {
+                    0 => "已关闭手电筒",
+                    1 => "手电筒：低亮模式",
+                    _ => "手电筒：高亮模式",
+                };
+                self.show_notice(msg.to_owned(), false, cx);
+            }
+            Err(err) => {
+                self.show_notice(format!("手电筒控制失败: {err}"), true, cx);
+            }
+        }
+    }
+
+    fn set_auto_brightness(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        haptic_click();
+        match write_auto_brightness(enabled) {
+            Ok(()) => {
+                self.auto_brightness = enabled;
+                let msg = if enabled {
+                    "已开启 60Hz 平滑自动亮度"
+                } else {
+                    "已关闭自动亮度"
+                };
+                self.show_notice(msg.to_owned(), false, cx);
+            }
+            Err(err) => {
+                self.show_notice(format!("保存自动亮度失败: {err}"), true, cx);
+            }
+        }
+    }
+
+    fn set_usb_mode(&mut self, mode: &'static str, label: &'static str, cx: &mut Context<Self>) {
+        haptic_click();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let res = cx
+                .background_spawn(async move { write_usb_mode(mode) })
+                .await;
+            let _ = this.update(cx, |v, cx| match res {
+                Ok(()) => {
+                    v.usb_mode = mode.to_owned();
+                    v.show_notice(format!("USB-C 已切换为：{label}"), false, cx);
+                }
+                Err(err) => {
+                    v.show_notice(format!("USB 模式切换失败: {err}"), true, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn set_gnss(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        haptic_click();
+        match write_gnss_enabled(enabled) {
+            Ok(()) => {
+                self.gnss_enabled = enabled;
+                self.gnss_summary = read_gnss_summary(enabled);
+                let msg = if enabled {
+                    "已启用硬件 GPS 定位（QMI LOC）"
+                } else {
+                    "已关闭硬件 GPS（释放基带功耗）"
+                };
+                self.show_notice(msg.to_owned(), false, cx);
+            }
+            Err(err) => {
+                self.show_notice(format!("GPS 切换失败: {err}"), true, cx);
+            }
+        }
     }
 
     fn refresh_metrics_async(&mut self, cx: &mut Context<Self>) {
@@ -585,6 +842,7 @@ impl Render for PowerView {
                     selected,
                     cx.listener(move |this, _: &ClickEvent, _, cx| {
                         cx.stop_propagation();
+                        haptic_click();
                         match write_saved_limit(pct) {
                             Ok(()) => {
                                 this.limit_pct = pct;
@@ -665,6 +923,160 @@ impl Render for PowerView {
                     .child(hdr_hint),
             );
 
+        let abl_options: &[(bool, &'static str)] = &[(false, "关闭"), (true, "开启")];
+        let abl_seg = div()
+            .flex()
+            .p(px(3.))
+            .gap(px(3.))
+            .rounded(control_radius(&self.look))
+            .bg(control_fill(&self.look))
+            .children(abl_options.iter().map(|&(enabled, label)| {
+                let selected = self.auto_brightness == enabled;
+                segmented_option(
+                    &self.look,
+                    if enabled { "abl-on" } else { "abl-off" },
+                    label,
+                    selected,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.set_auto_brightness(enabled, cx);
+                    }),
+                )
+            }));
+
+        let abl_island = island(&self.look)
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .px(px(ROW_PAD))
+            .py(px(14.))
+            .child(abl_seg)
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(solid(self.look.palette.secondary))
+                    .child("由事件驱动的 SLPI 环境光服务配合 SW43408 60Hz 平滑背光驱动；手动拉滑块会自动记录偏好偏移，熄屏/休眠自动释放传感器保深度睡眠。"),
+            );
+
+        let torch_options: &[(u8, &'static str)] = &[(0, "关闭"), (1, "低亮"), (2, "高亮")];
+        let torch_seg = div()
+            .flex()
+            .p(px(3.))
+            .gap(px(3.))
+            .rounded(control_radius(&self.look))
+            .bg(control_fill(&self.look))
+            .children(torch_options.iter().map(|&(lvl, label)| {
+                let selected = self.torch_level == lvl;
+                segmented_option(
+                    &self.look,
+                    format!("torch-{lvl}"),
+                    label,
+                    selected,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.set_torch(lvl, cx);
+                    }),
+                )
+            }));
+
+        let torch_island = island(&self.look)
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .px(px(ROW_PAD))
+            .py(px(14.))
+            .child(torch_seg)
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(solid(self.look.palette.secondary))
+                    .child("双色温 PMI8998 闪光灯常亮模式（相机补光也会自动调用同一硬件节点）。"),
+            );
+
+        let usb_options: &[(&'static str, &'static str)] = &[
+            ("ncm", "网卡"),
+            ("storage", "U 盘"),
+            ("hid", "键鼠"),
+            ("uvc", "摄像头"),
+            ("off", "关闭"),
+        ];
+        let usb_seg = div()
+            .flex()
+            .p(px(3.))
+            .gap(px(3.))
+            .rounded(control_radius(&self.look))
+            .bg(control_fill(&self.look))
+            .children(usb_options.iter().map(|&(mode, label)| {
+                let selected = self.usb_mode == mode;
+                segmented_option(
+                    &self.look,
+                    format!("usb-{mode}"),
+                    label,
+                    selected,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.set_usb_mode(mode, label, cx);
+                    }),
+                )
+            }));
+
+        let usb_hint = match self.usb_mode.as_str() {
+            "storage" => "挂载 ~/USB-ISO/*.iso（只读启动盘）或 /var/lib/blueline/usb-iso.img，同时保留 NCM SSH（172.16.42.1）。",
+            "hid" => "向主机暴露 USB 键鼠（/dev/hidg0, /dev/hidg1），同时保留 NCM SSH。",
+            "uvc" => "向主机暴露 720p/1080p MJPEG 免驱 UVC 摄像头节点，同时保留 NCM SSH。",
+            "off" => "已解绑 UDC，纯充电与最低空闲功耗。",
+            _ => "USB NCM 网卡模式（手机 172.16.42.1/24，便于 USB SSH 调试与救急）。",
+        };
+
+        let usb_island = island(&self.look)
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .px(px(ROW_PAD))
+            .py(px(14.))
+            .child(usb_seg)
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(solid(self.look.palette.secondary))
+                    .child(usb_hint),
+            );
+
+        let gnss_options: &[(bool, &'static str)] = &[(false, "关闭"), (true, "开启")];
+        let gnss_seg = div()
+            .flex()
+            .p(px(3.))
+            .gap(px(3.))
+            .rounded(control_radius(&self.look))
+            .bg(control_fill(&self.look))
+            .children(gnss_options.iter().map(|&(enabled, label)| {
+                let selected = self.gnss_enabled == enabled;
+                segmented_option(
+                    &self.look,
+                    if enabled { "gnss-on" } else { "gnss-off" },
+                    label,
+                    selected,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.set_gnss(enabled, cx);
+                    }),
+                )
+            }));
+
+        let gnss_island = island(&self.look)
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .px(px(ROW_PAD))
+            .py(px(14.))
+            .child(gnss_seg)
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(solid(self.look.palette.secondary))
+                    .child(self.gnss_summary.clone()),
+            );
+
         let _ = Path::new(CHARGER_DIR);
 
         let body: Vec<AnyElement> = vec![
@@ -673,8 +1085,16 @@ impl Render for PowerView {
             mode_island.into_any_element(),
             section_chip(&self.look, "电量上限").into_any_element(),
             cap_island.into_any_element(),
+            section_chip(&self.look, "自动亮度").into_any_element(),
+            abl_island.into_any_element(),
             section_chip(&self.look, "显示 HDR").into_any_element(),
             hdr_island.into_any_element(),
+            section_chip(&self.look, "手电筒").into_any_element(),
+            torch_island.into_any_element(),
+            section_chip(&self.look, "USB-C 模式").into_any_element(),
+            usb_island.into_any_element(),
+            section_chip(&self.look, "硬件 GPS").into_any_element(),
+            gnss_island.into_any_element(),
         ];
 
         root_shell(
@@ -683,7 +1103,7 @@ impl Render for PowerView {
             &self.focus_handle,
             "power-scroll",
             &self.scroll_handle,
-            top_bar(&self.look, "电源与旁路", None),
+            top_bar(&self.look, "Pixel 3 控制中心", None),
             body,
             self.notice.as_ref(),
         )

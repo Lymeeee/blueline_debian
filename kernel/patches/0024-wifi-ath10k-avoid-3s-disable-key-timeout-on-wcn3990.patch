@@ -1,0 +1,47 @@
+From 28ba91280b8da9d8e4094b7c774985374b25c332 Mon Sep 17 00:00:00 2001
+From: Antigravity <antigravity@local>
+Date: Sat, 2 Jan 2027 16:37:33 +0800
+Subject: [PATCH] wifi: ath10k: avoid 3s DISABLE_KEY timeout during WCN3990
+ disconnect/suspend
+
+On Qualcomm WCN3990 (ath10k_snoc), firmware frequently omits the
+HTT_T2H_MSG_TYPE_SEC_IND completion when removing peer keys during
+disconnect/s2idle suspend, stalling suspend for 3 seconds (-110) per key.
+
+For DISABLE_KEY on WCN3990, bound the completion wait to 200 ms and
+return 0 if the firmware completes key teardown silently, leaving
+SET_KEY untouched with its full 3-second timeout.
+---
+ drivers/net/wireless/ath/ath10k/mac.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/drivers/net/wireless/ath/ath10k/mac.c b/drivers/net/wireless/ath/ath10k/mac.c
+index 8e60469..7f1d7e0 100644
+--- a/drivers/net/wireless/ath/ath10k/mac.c
++++ b/drivers/net/wireless/ath/ath10k/mac.c
+@@ -324,6 +324,22 @@ static int ath10k_install_key(struct ath10k_vif *arvif,
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * WCN3990 firmware frequently omits HTT_T2H_MSG_TYPE_SEC_IND on
++	 * DISABLE_KEY during disconnect/suspend teardown, stalling suspend
++	 * for 3 seconds with -ETIMEDOUT (-110) per key. Cap the wait on
++	 * DISABLE_KEY and treat a silent teardown cleanly on WCN3990.
++	 */
++	if (cmd == DISABLE_KEY && QCA_REV_WCN3990(ar)) {
++		time_left = wait_for_completion_timeout(&ar->install_key_done,
++							msecs_to_jiffies(200));
++		if (time_left == 0)
++			ath10k_dbg(ar, ATH10K_DBG_MAC,
++				   "wcn3990 disable_key ack omitted for %pM\n",
++				   macaddr);
++		return 0;
++	}
++
+ 	time_left = wait_for_completion_timeout(&ar->install_key_done, 3 * HZ);
+ 	if (time_left == 0)
+ 		return -ETIMEDOUT;
+-- 
+2.98.0
+

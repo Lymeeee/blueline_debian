@@ -1,0 +1,4 @@
+# Allow video group members (braun camera daemon and debian desktop user) to
+# control PMI8998 rear camera flash/torch LEDs without root privileges.
+SUBSYSTEM=="leds", KERNEL=="*:flash*", RUN+="/bin/sh -c 'for f in brightness flash_strobe flash_timeout flash_brightness; do [ -e /sys$devpath/$f ] && chgrp video /sys$devpath/$f && chmod 0664 /sys$devpath/$f; done'"
+SUBSYSTEM=="leds", KERNEL=="*:torch*", RUN+="/bin/sh -c 'for f in brightness; do [ -e /sys$devpath/$f ] && chgrp video /sys$devpath/$f && chmod 0664 /sys$devpath/$f; done'"
