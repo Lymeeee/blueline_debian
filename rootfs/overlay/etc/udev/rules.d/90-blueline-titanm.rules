@@ -1,0 +1,2 @@
+# Allow plugdev users (e.g. debian / blueline-power) to query Google Titan M (/dev/citadel0)
+KERNEL=="citadel[0-9]*", GROUP="plugdev", MODE="0660"

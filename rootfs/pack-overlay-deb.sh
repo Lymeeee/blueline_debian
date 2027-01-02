@@ -33,9 +33,13 @@ rmdir "${PKG_DIR}/usr/lib/dmail" 2>/dev/null || true
 
 chmod 755 \
   "${PKG_DIR}/usr/local/bin/blueline-haptic" \
+  "${PKG_DIR}/usr/local/bin/blueline-spectral" \
+  "${PKG_DIR}/usr/local/bin/blueline-titanm" \
+  "${PKG_DIR}/usr/local/sbin/blueline-active-edge" \
   "${PKG_DIR}/usr/local/sbin/blueline-autobrightness.py" \
   "${PKG_DIR}/usr/local/sbin/blueline-color-init.sh" \
   "${PKG_DIR}/usr/local/sbin/blueline-gnss.py" \
+  "${PKG_DIR}/usr/local/sbin/blueline-nfc.py" \
   "${PKG_DIR}/usr/local/sbin/blueline-ota-apply" \
   "${PKG_DIR}/usr/local/sbin/blueline-sched-tune.sh" \
   "${PKG_DIR}/usr/local/sbin/blueline-usb-gadget.sh" \
@@ -87,6 +91,7 @@ if [ -d /run/systemd/system ]; then
   systemctl daemon-reload || true
   udevadm control --reload-rules 2>/dev/null || true
   udevadm trigger --subsystem-match=leds 2>/dev/null || true
+  udevadm trigger --subsystem-match=citadel 2>/dev/null || true
   systemctl try-restart braun.service || true
   systemctl enable blueline-usb-gadget.service || true
   systemctl enable blueline-camera-fix.service || true
@@ -95,6 +100,7 @@ if [ -d /run/systemd/system ]; then
   systemctl enable blueline-charge-guard.service || true
   systemctl enable --now blueline-autobrightness.service || true
   systemctl enable --now blueline-gnss.path || true
+  systemctl enable --now blueline-nfc.path || true
   sysctl -p /etc/sysctl.d/90-blueline-sched.conf 2>/dev/null || true
   systemctl restart blueline-sched-tune.service || true
   if [ -x /usr/libexec/blueline-charger ]; then

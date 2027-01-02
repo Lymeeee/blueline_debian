@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Read Pixel 3 rear ST VD6281 6-channel multispectral IIO sensor on demand.
+
+The kernel vd6281 driver caches a coherent 6-channel single-shot snapshot for
+150ms and autosuspends vreg_lvs1_1p8 after 500ms of inactivity, so querying
+this helper incurs zero background power draw.
+"""
+
+import argparse
+import glob
+import json
+import os
+import sys
+
+
+def find_vd6281() -> str | None:
+    for dev in sorted(glob.glob("/sys/bus/iio/devices/iio:device*")):
+        name_path = os.path.join(dev, "name")
+        try:
+            with open(name_path, "r", encoding="utf-8") as f:
+                if f.read().strip() == "vd6281":
+                    return dev
+        except OSError:
+            continue
+    return None
+
+
+def read_num(path: str, default: float = 0.0) -> float:
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return float(f.read().strip())
+    except (OSError, ValueError):
+        return default
+
+
+def estimate_cct_kelvin(r: int, g: int, b: int) -> int | None:
+    total = r + g + b
+    if total < 300:
+        return None
+    # Approximate sRGB -> CIE 1931 XYZ using normalized spectral counts
+    rn = r / total
+    gn = g / total
+    bn = b / total
+    x_tri = 0.4124 * rn + 0.3576 * gn + 0.1805 * bn
+    y_tri = 0.2126 * rn + 0.7152 * gn + 0.0722 * bn
+    z_tri = 0.0193 * rn + 0.1192 * gn + 0.9505 * bn
+    denom = x_tri + y_tri + z_tri
+    if denom <= 1e-6:
+        return None
+    cx = x_tri / denom
+    cy = y_tri / denom
+    if abs(0.1858 - cy) < 1e-4:
+        return None
+    # McCamy's cubic approximation
+    n = (cx - 0.3320) / (0.1858 - cy)
+    cct = 449.0 * (n ** 3) + 3525.0 * (n ** 2) + 6823.3 * n + 5520.33
+    if cct < 1500.0 or cct > 15000.0:
+        return None
+    return int(round(cct))
+
+
+def sample() -> dict:
+    dev = find_vd6281()
+    if not dev:
+        return {"present": False, "error": "未检测到 VD6281 光谱传感器（iio:device）"}
+
+    try:
+        red = int(read_num(os.path.join(dev, "in_intensity_red_raw")))
+        green = int(read_num(os.path.join(dev, "in_intensity_green_raw")))
+        blue = int(read_num(os.path.join(dev, "in_intensity_blue_raw")))
+        uv = int(read_num(os.path.join(dev, "in_intensity_uv_raw")))
+        ir = int(read_num(os.path.join(dev, "in_intensity_ir_raw")))
+        clear = int(read_num(os.path.join(dev, "in_intensity_clear_raw")))
+        gain = read_num(os.path.join(dev, "in_intensity_hardwaregain"), 10.0)
+        int_time_s = read_num(os.path.join(dev, "in_intensity_integration_time"), 0.08)
+    except OSError as exc:
+        return {"present": True, "error": str(exc)}
+
+    cct = estimate_cct_kelvin(red, green, blue)
+    ir_ratio = round(ir / max(clear, 1), 3) if clear > 0 else 0.0
+    return {
+        "present": True,
+        "device": os.path.basename(dev),
+        "red": red,
+        "green": green,
+        "blue": blue,
+        "uv": uv,
+        "ir": ir,
+        "clear": clear,
+        "gain": round(gain, 2),
+        "integration_ms": round(int_time_s * 1000.0, 1),
+        "cct_k": cct,
+        "ir_ratio": ir_ratio,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Pixel 3 ST VD6281 spectral readout")
+    parser.add_argument("--json", action="store_true", help="Output JSON")
+    args = parser.parse_args()
+
+    data = sample()
+    if args.json:
+        print(json.dumps(data, ensure_ascii=False))
+        return 0 if data.get("present") and "error" not in data else 1
+
+    if not data.get("present") or "error" in data:
+        print(f"VD6281: {data.get('error', '不可用')}", file=sys.stderr)
+        return 1
+
+    cct_str = f"{data['cct_k']} K" if data["cct_k"] else "暗场/不足"
+    print(
+        f"VD6281 ({data['device']}, {data['gain']}x, {data['integration_ms']}ms)  "
+        f"CCT ≈ {cct_str}"
+    )
+    print(
+        f"  R={data['red']}  G={data['green']}  B={data['blue']}  "
+        f"Clear={data['clear']}  IR={data['ir']}  UV={data['uv']}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

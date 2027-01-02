@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Opt-in toggle for Pixel 3 Active Edge (SLPI max11261 / elmyra squeeze sensor).
+#
+# IMPORTANT: Leaving max11261 active in SLPI causes ~445 Hz SLPI wakeups on
+# mainline Linux and prevents SDM845 CXSD/AOSD s2idle deep sleep. It therefore
+# stays disabled by default and is strictly opt-in via this helper.
+set -euo pipefail
+
+ENABLED_DIR="/usr/share/qcom/sensors"
+DISABLED_DIR="/usr/share/qcom/sensors.disabled"
+PATTERNS=("*max11261*" "*elmyra*" "*squeeze*")
+
+find_matches() {
+  local dir="$1"
+  [ -d "$dir" ] || return 0
+  for pat in "${PATTERNS[@]}"; do
+    find "$dir" -maxdepth 2 -iname "$pat" 2>/dev/null
+  done | sort -u
+}
+
+cmd="${1:-status}"
+case "$cmd" in
+  status)
+    en="$(find_matches "$ENABLED_DIR")"
+    dis="$(find_matches "$DISABLED_DIR")"
+    if [ -n "$en" ]; then
+      echo "Active Edge (SLPI max11261): ENABLED"
+      echo "$en"
+      echo "Note: SLPI squeeze polling prevents deep s2idle sleep; run 'sudo blueline-active-edge disable' to restore 91%+ CXSD/AOSD sleep."
+    elif [ -n "$dis" ]; then
+      echo "Active Edge (SLPI max11261): DISABLED (recommended for deep sleep)"
+      echo "$dis"
+    else
+      echo "Active Edge (SLPI max11261): no SLPI sensor registry files found under $ENABLED_DIR or $DISABLED_DIR"
+    fi
+    ;;
+  enable)
+    if [ "$(id -u)" -ne 0 ]; then
+      echo "Please run as root (sudo blueline-active-edge enable)" >&2
+      exit 1
+    fi
+    mkdir -p "$ENABLED_DIR"
+    dis="$(find_matches "$DISABLED_DIR")"
+    if [ -z "$dis" ]; then
+      echo "No disabled max11261/elmyra sensor registry files found in $DISABLED_DIR"
+      exit 0
+    fi
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      mv -v "$f" "$ENABLED_DIR/"
+    done <<< "$dis"
+    echo "Enabled Active Edge SLPI registry. Restarting SLPI sensor stack (reboot recommended if SLPI already loaded)."
+    echo "WARNING: Active Edge causes ~445 Hz SLPI wakeups and will block deep s2idle sleep until disabled."
+    systemctl try-restart iio-sensor-proxy.service 2>/dev/null || true
+    ;;
+  disable)
+    if [ "$(id -u)" -ne 0 ]; then
+      echo "Please run as root (sudo blueline-active-edge disable)" >&2
+      exit 1
+    fi
+    mkdir -p "$DISABLED_DIR"
+    en="$(find_matches "$ENABLED_DIR")"
+    if [ -z "$en" ]; then
+      echo "Active Edge is already disabled."
+      exit 0
+    fi
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      mv -v "$f" "$DISABLED_DIR/"
+    done <<< "$en"
+    echo "Disabled Active Edge SLPI registry (restores deep s2idle sleep after reboot)."
+    systemctl try-restart iio-sensor-proxy.service 2>/dev/null || true
+    ;;
+  *)
+    echo "Usage: $0 {status|enable|disable}" >&2
+    exit 2
+    ;;
+esac

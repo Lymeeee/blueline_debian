@@ -189,9 +189,13 @@ mmdebstrap \
 echo "==> Applying overlay configuration..."
 cp -a "${SCRIPT_DIR}/overlay/." "${ROOTFS_DIR}/"
 chmod +x "${ROOTFS_DIR}/usr/local/bin/blueline-haptic"
+chmod +x "${ROOTFS_DIR}/usr/local/bin/blueline-spectral"
+chmod +x "${ROOTFS_DIR}/usr/local/bin/blueline-titanm"
+chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-active-edge"
 chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-autobrightness.py"
 chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-color-init.sh"
 chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-gnss.py"
+chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-nfc.py"
 chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-ota-apply"
 chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-sched-tune.sh"
 chmod +x "${ROOTFS_DIR}/usr/local/sbin/blueline-usb-gadget.sh"
@@ -352,6 +356,7 @@ systemctl enable blueline-sched-tune.service || true
 systemctl enable blueline-charge-guard.service || true
 systemctl enable blueline-autobrightness.service || true
 systemctl enable blueline-gnss.path || true
+systemctl enable blueline-nfc.path || true
 if [ "${PROFILE}" = "denial" ]; then
   mkdir -p /etc/apt/keyrings
   curl -fsSL "https://packages.denialwm.org/denial-repo-key.asc" -o /etc/apt/keyrings/denial.asc

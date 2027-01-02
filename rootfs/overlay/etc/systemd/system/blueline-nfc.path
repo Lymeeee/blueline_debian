@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch /var/lib/blueline/nfc to start Pixel 3 PN557 NFC on demand
+
+[Path]
+PathChanged=/var/lib/blueline/nfc
+Unit=blueline-nfc.service
+
+[Install]
+WantedBy=multi-user.target

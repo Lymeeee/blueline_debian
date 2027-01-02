@@ -26,6 +26,8 @@ const AUTO_BL_FILE: &str = "/var/lib/blueline/auto-brightness";
 const USB_MODE_FILE: &str = "/var/lib/blueline/usb-mode";
 const GNSS_STATE_FILE: &str = "/var/lib/blueline/gnss";
 const GNSS_STATUS_FILE: &str = "/run/blueline-gnss.status";
+const NFC_STATE_FILE: &str = "/var/lib/blueline/nfc";
+const NFC_STATUS_FILE: &str = "/run/blueline-nfc.status";
 const HAPTIC_DURATION_PATH: &str = "/sys/class/leds/vibrator/duration";
 const HAPTIC_ACTIVATE_PATH: &str = "/sys/class/leds/vibrator/activate";
 const HDR_OUTPUT: &str = "DSI-1";
@@ -39,6 +41,49 @@ struct GnssStatus {
     lon: Option<f64>,
     alt: Option<f64>,
     sats: Option<u32>,
+}
+
+#[derive(serde::Deserialize)]
+struct NfcStatus {
+    state: String,
+    uid: Option<String>,
+    protocol: Option<String>,
+    sak: Option<String>,
+    card_count: Option<u32>,
+    error: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct TitanMBoardId {
+    #[serde(rename = "type")]
+    board_type: String,
+}
+
+#[derive(serde::Deserialize)]
+struct TitanMSleepStats {
+    wake_count: u64,
+    deep_sleep_count: u64,
+}
+
+#[derive(serde::Deserialize)]
+struct TitanMInfo {
+    present: bool,
+    version: Option<String>,
+    board_id: Option<TitanMBoardId>,
+    low_power_stats: Option<TitanMSleepStats>,
+    error: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct SpectralSample {
+    present: bool,
+    red: Option<u32>,
+    green: Option<u32>,
+    blue: Option<u32>,
+    ir: Option<u32>,
+    uv: Option<u32>,
+    cct_k: Option<u32>,
+    error: Option<String>,
 }
 
 fn haptic_click() {
@@ -171,6 +216,105 @@ fn read_gnss_summary(enabled: bool) -> String {
         "error" => "QMI LOC 启动失败（确认基带在线）".to_owned(),
         _ => "待启动...".to_owned(),
     }
+}
+
+fn read_nfc_enabled() -> bool {
+    matches!(
+        read_text(NFC_STATE_FILE).to_ascii_lowercase().as_str(),
+        "1" | "on" | "true" | "enabled"
+    )
+}
+
+fn write_nfc_enabled(enabled: bool) -> Result<(), String> {
+    write_state_file(NFC_STATE_FILE, if enabled { "on" } else { "off" })
+}
+
+fn read_nfc_summary(enabled: bool) -> String {
+    if !enabled {
+        return "已关闭（PN557 硬断电，0 休眠功耗）".to_owned();
+    }
+    let raw = read_text(NFC_STATUS_FILE);
+    let Ok(st) = serde_json::from_str::<NfcStatus>(&raw) else {
+        return "正在唤醒 PN557 读卡器...".to_owned();
+    };
+    match st.state.as_str() {
+        "tag" => {
+            let uid = st.uid.unwrap_or_else(|| "UNKNOWN".to_owned());
+            let proto = st.protocol.unwrap_or_else(|| "NFC".to_owned());
+            let cnt = st.card_count.unwrap_or(1);
+            if let Some(sak) = st.sak {
+                format!("已读卡 #{cnt} · {proto} · UID {uid} (SAK {sak})")
+            } else {
+                format!("已读卡 #{cnt} · {proto} · UID {uid}")
+            }
+        }
+        "polling" => "等待贴近 NFC 卡片 / 标签（ISO14443-A/B · MIFARE · FeliCa · ISO15693）".to_owned(),
+        "error" => format!(
+            "NFC 错误：{}",
+            st.error.unwrap_or_else(|| "初始化失败".to_owned())
+        ),
+        _ => "正在唤醒 PN557 读卡器...".to_owned(),
+    }
+}
+
+fn read_titanm_summary() -> String {
+    let out = match Command::new("/usr/local/bin/blueline-titanm")
+        .args(["info", "--json"])
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => return format!("无法调用 blueline-titanm：{e}"),
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Ok(info) = serde_json::from_str::<TitanMInfo>(text.trim()) else {
+        return "未检测到 Titan M 响应".to_owned();
+    };
+    if !info.present || info.error.is_some() {
+        return info
+            .error
+            .unwrap_or_else(|| "未检测到 /dev/citadel0".to_owned());
+    }
+    let ver = info.version.unwrap_or_else(|| "unknown".to_owned());
+    let board = info
+        .board_id
+        .map(|b| format!(" · Board {}", b.board_type))
+        .unwrap_or_default();
+    let sleep = info
+        .low_power_stats
+        .map(|s| format!(" · 唤醒 {} / 深睡 {}", s.wake_count, s.deep_sleep_count))
+        .unwrap_or_default();
+    format!("在线 · {ver}{board}{sleep}")
+}
+
+fn read_spectral_summary() -> String {
+    let out = match Command::new("/usr/local/bin/blueline-spectral")
+        .arg("--json")
+        .output()
+    {
+        Ok(o) => o,
+        Err(e) => return format!("无法调用 blueline-spectral：{e}"),
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let Ok(s) = serde_json::from_str::<SpectralSample>(text.trim()) else {
+        return "未检测到 VD6281 输出".to_owned();
+    };
+    if !s.present || s.error.is_some() {
+        return s
+            .error
+            .unwrap_or_else(|| "未检测到 VD6281 光谱传感器".to_owned());
+    }
+    let cct = s
+        .cct_k
+        .map(|k| format!("{k} K"))
+        .unwrap_or_else(|| "暗场".to_owned());
+    format!(
+        "色温 {cct} · R {} / G {} / B {} · IR {} / UV {}",
+        s.red.unwrap_or(0),
+        s.green.unwrap_or(0),
+        s.blue.unwrap_or(0),
+        s.ir.unwrap_or(0),
+        s.uv.unwrap_or(0),
+    )
 }
 
 #[derive(Default, Clone)]
@@ -387,6 +531,10 @@ pub struct PowerView {
     usb_mode: String,
     gnss_enabled: bool,
     gnss_summary: String,
+    nfc_enabled: bool,
+    nfc_summary: String,
+    titanm_summary: String,
+    spectral_summary: String,
     metrics: PowerMetrics,
     notice: Option<Notice>,
     notice_gen: u64,
@@ -409,6 +557,10 @@ impl PowerView {
             usb_mode: "ncm".to_owned(),
             gnss_enabled: false,
             gnss_summary: "已关闭（不占用基带休眠功耗）".to_owned(),
+            nfc_enabled: false,
+            nfc_summary: "已关闭（PN557 硬断电，0 休眠功耗）".to_owned(),
+            titanm_summary: "正在检测 Titan M 安全芯片...".to_owned(),
+            spectral_summary: "待机中（按需单次采样，500ms 后自动断电）".to_owned(),
             metrics: PowerMetrics::default(),
             notice: None,
             notice_gen: 0,
@@ -426,6 +578,9 @@ impl PowerView {
                 usb_mode,
                 gnss_enabled,
                 gnss_summary,
+                nfc_enabled,
+                nfc_summary,
+                titanm_summary,
             ) = cx
                 .background_spawn(async {
                     let mut tcpm = find_tcpm_dir();
@@ -437,7 +592,23 @@ impl PowerView {
                     let usb = read_usb_mode();
                     let gnss = read_gnss_enabled();
                     let gnss_text = read_gnss_summary(gnss);
-                    (tcpm, lim, m, hdr, torch, abl, usb, gnss, gnss_text)
+                    let nfc = read_nfc_enabled();
+                    let nfc_text = read_nfc_summary(nfc);
+                    let titanm_text = read_titanm_summary();
+                    (
+                        tcpm,
+                        lim,
+                        m,
+                        hdr,
+                        torch,
+                        abl,
+                        usb,
+                        gnss,
+                        gnss_text,
+                        nfc,
+                        nfc_text,
+                        titanm_text,
+                    )
                 })
                 .await;
             let _ = this.update(cx, |v, cx| {
@@ -450,6 +621,9 @@ impl PowerView {
                 v.usb_mode = usb_mode;
                 v.gnss_enabled = gnss_enabled;
                 v.gnss_summary = gnss_summary;
+                v.nfc_enabled = nfc_enabled;
+                v.nfc_summary = nfc_summary;
+                v.titanm_summary = titanm_summary;
                 cx.notify();
             });
         })
@@ -485,17 +659,20 @@ impl PowerView {
                 cx.background_executor()
                     .timer(Duration::from_secs(1))
                     .await;
-                let Ok((mut tcpm_dir, limit_pct, gnss_enabled)) =
-                    this.update(cx, |v, _| (v.tcpm_dir.clone(), v.limit_pct, v.gnss_enabled))
+                let Ok((mut tcpm_dir, limit_pct, gnss_enabled, nfc_enabled)) =
+                    this.update(cx, |v, _| {
+                        (v.tcpm_dir.clone(), v.limit_pct, v.gnss_enabled, v.nfc_enabled)
+                    })
                 else {
                     return;
                 };
-                let (tcpm_dir, metrics, torch_level, gnss_summary) = cx
+                let (tcpm_dir, metrics, torch_level, gnss_summary, nfc_summary) = cx
                     .background_spawn(async move {
                         let m = collect_metrics(&mut tcpm_dir, limit_pct);
                         let torch = read_torch_level();
                         let gnss_text = read_gnss_summary(gnss_enabled);
-                        (tcpm_dir, m, torch, gnss_text)
+                        let nfc_text = read_nfc_summary(nfc_enabled);
+                        (tcpm_dir, m, torch, gnss_text, nfc_text)
                     })
                     .await;
                 if this
@@ -504,6 +681,7 @@ impl PowerView {
                         v.metrics = metrics;
                         v.torch_level = torch_level;
                         v.gnss_summary = gnss_summary;
+                        v.nfc_summary = nfc_summary;
                         cx.notify();
                     })
                     .is_err()
@@ -646,6 +824,53 @@ impl PowerView {
                 self.show_notice(format!("GPS 切换失败: {err}"), true, cx);
             }
         }
+    }
+
+    fn set_nfc(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        haptic_click();
+        match write_nfc_enabled(enabled) {
+            Ok(()) => {
+                self.nfc_enabled = enabled;
+                self.nfc_summary = read_nfc_summary(enabled);
+                let msg = if enabled {
+                    "已开启 NFC 读卡（PN557）"
+                } else {
+                    "已关闭 NFC（PN557 硬断电）"
+                };
+                self.show_notice(msg.to_owned(), false, cx);
+            }
+            Err(err) => {
+                self.show_notice(format!("NFC 切换失败: {err}"), true, cx);
+            }
+        }
+    }
+
+    fn query_titanm(&mut self, cx: &mut Context<Self>) {
+        haptic_click();
+        self.titanm_summary = "正在唤醒 Titan M（SPI Nugget V1）...".to_owned();
+        cx.notify();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let summary = cx.background_spawn(async { read_titanm_summary() }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.titanm_summary = summary;
+                v.show_notice("已刷新 Titan M 状态".to_owned(), false, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn sample_spectral(&mut self, cx: &mut Context<Self>) {
+        haptic_click();
+        self.spectral_summary = "正在触发 VD6281 6 通道光谱采样...".to_owned();
+        cx.notify();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let summary = cx.background_spawn(async { read_spectral_summary() }).await;
+            let _ = this.update(cx, |v, cx| {
+                v.spectral_summary = summary;
+                v.show_notice("光谱采样完成（500ms 后自动休眠）".to_owned(), false, cx);
+            });
+        })
+        .detach();
     }
 
     fn refresh_metrics_async(&mut self, cx: &mut Context<Self>) {
@@ -1077,6 +1302,101 @@ impl Render for PowerView {
                     .child(self.gnss_summary.clone()),
             );
 
+        let nfc_options: &[(bool, &'static str)] = &[(false, "关闭"), (true, "开启")];
+        let nfc_seg = div()
+            .flex()
+            .p(px(3.))
+            .gap(px(3.))
+            .rounded(control_radius(&self.look))
+            .bg(control_fill(&self.look))
+            .children(nfc_options.iter().map(|&(enabled, label)| {
+                let selected = self.nfc_enabled == enabled;
+                segmented_option(
+                    &self.look,
+                    if enabled { "nfc-on" } else { "nfc-off" },
+                    label,
+                    selected,
+                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.set_nfc(enabled, cx);
+                    }),
+                )
+            }));
+
+        let nfc_island = island(&self.look)
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .px(px(ROW_PAD))
+            .py(px(14.))
+            .child(nfc_seg)
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(solid(self.look.palette.secondary))
+                    .child(self.nfc_summary.clone()),
+            );
+
+        let titanm_btn = div()
+            .flex()
+            .p(px(3.))
+            .rounded(control_radius(&self.look))
+            .bg(control_fill(&self.look))
+            .child(segmented_option(
+                &self.look,
+                "titanm-refresh",
+                "查询 Titan M 状态",
+                true,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.query_titanm(cx);
+                }),
+            ));
+
+        let titanm_island = island(&self.look)
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .px(px(ROW_PAD))
+            .py(px(14.))
+            .child(titanm_btn)
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(solid(self.look.palette.secondary))
+                    .child(self.titanm_summary.clone()),
+            );
+
+        let spectral_btn = div()
+            .flex()
+            .p(px(3.))
+            .rounded(control_radius(&self.look))
+            .bg(control_fill(&self.look))
+            .child(segmented_option(
+                &self.look,
+                "spectral-sample",
+                "单次光谱采样（R/G/B/IR/UV）",
+                true,
+                cx.listener(|this, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.sample_spectral(cx);
+                }),
+            ));
+
+        let spectral_island = island(&self.look)
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .px(px(ROW_PAD))
+            .py(px(14.))
+            .child(spectral_btn)
+            .child(
+                div()
+                    .text_size(px(13.))
+                    .text_color(solid(self.look.palette.secondary))
+                    .child(self.spectral_summary.clone()),
+            );
+
         let _ = Path::new(CHARGER_DIR);
 
         let body: Vec<AnyElement> = vec![
@@ -1095,6 +1415,12 @@ impl Render for PowerView {
             usb_island.into_any_element(),
             section_chip(&self.look, "硬件 GPS").into_any_element(),
             gnss_island.into_any_element(),
+            section_chip(&self.look, "NFC 读卡").into_any_element(),
+            nfc_island.into_any_element(),
+            section_chip(&self.look, "Titan M 安全芯片").into_any_element(),
+            titanm_island.into_any_element(),
+            section_chip(&self.look, "后置光谱传感器").into_any_element(),
+            spectral_island.into_any_element(),
         ];
 
         root_shell(

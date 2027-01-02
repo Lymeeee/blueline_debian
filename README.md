@@ -12,7 +12,7 @@
 | --- | --- | --- |
 | **显示 & GPU** | ✅ 可用 | LG SW43408 OLED + Adreno 630；支持 DCI-P3 D65 EDID、出厂 ICC、DSI DSPP PQ LUT HDR 通路（`10→8` 抖动 + 1023 档 HBM）、60Hz 平滑背光渐变（补丁 `0023`）与事件驱动 SLPI 自动亮度服务（`blueline-autobrightness.service`）；`blueline-sched-tune.service` 为 `deniald` 开启 RT 调度与 GPU IRQ 绑核 |
 | **触控** | ✅ 可用 | `stmfts5`；补丁 `0017` 已在驱动内修复 `s2idle` 唤醒竞态并自动重试上电，`blueline-resume.sh` 仅保留失联兜底与 IRQ 绑核 |
-| **USB-C & 充电** | ✅ 可用 | PMI8998 Type-C / PD PHY，支持 DRP、USB 3.0 5Gbps、9V/18W USB-PD 快充；已修复 `pmi8998_fg` 电量计电流正负号；`blueline-power`（Pixel 3 控制中心）集成旁路/禁充、电量上限、HDR、自动亮度、手电筒、USB-C 多模式切换与 GPS |
+| **USB-C & 充电** | ✅ 可用 | PMI8998 Type-C / PD PHY，支持 DRP、USB 3.0 5Gbps、9V/18W USB-PD 快充；已修复 `pmi8998_fg` 电量计电流正负号；`blueline-power`（Pixel 3 控制中心）集成旁路/禁充、电量上限、HDR、自动亮度、手电筒、USB-C 多模式切换、GPS、NFC、Titan M 与光谱采样 |
 | **无线充电** | ✅ 可用 | `i2c10` 上的 `p9221` 驱动与 PMI8998 `DCIN` 通路（补丁 `0015`）已打通并随内核自动打包；支持 Qi BPP 5V/900mA 与 EPP 9V/1100mA、`dc-plugin` 状态上报及旁路供电联动 |
 | **USB 多功能 Gadget** | ✅ 可用 | 基于 ConfigFS 的多功能切换脚本（`ncm` 网卡 `172.16.42.1/24` / `storage` 启动盘 ISO / `hid` 键鼠 / `uvc` 摄像头 / `off`），可在控制中心一键切换；休眠未插线时由 `blueline-usb-sleep.sh` 自动解绑保休眠 |
 | **Wi-Fi** | ✅ 可用 | `ath10k_snoc` (WCN3990)。`blueline-wifi-fix.service` 延迟加载避开 MPSS 启动竞态；补丁 `0024` 已修复断连/休眠期 `DISABLE_KEY` 3 秒 `-110` 超时拖慢进休眠的问题 |
@@ -21,7 +21,9 @@
 | **指纹** | ✅ 可用 | FPC1270，通过自建的 `qcom_qseecom_mobile.ko` + `tz-qsee-fingerprintd` 走 TrustZone（含 UFS RPMB listener 和 Keymaster4 HAT 鉴权） |
 | **线性马达** | ✅ 可用 | `i2c5` 上的 `cs40l20`，配 `blueline-haptic` 清脆短振辅助并在控制中心操作中集成细腻触感反馈 |
 | **相机 & 闪光灯** | ✅ 可用 | 后摄 IMX363（2016×1512 60fps binned 低果冻预览 + 12MP 全像素连拍）+ `lc898219xi` 闭环 VCM 连续对焦 + `lc898123f40` 纯陀螺仪 OIS（`STILL` 防果冻、关闭未校准 Shift）+ 60Hz Smith Predictor 平滑自动曝光 + 双前摄 IMX355（含 `ak7375` AF）+ PMI8998 双色温闪光灯/手电筒 |
-| **传感器 / SLPI** | ✅ 可用 | `hexagonrpcd` + `libssc` + `iio-sensor-proxy` 与 Phonewave `steinerd`（修复跳过 0 Hz SSC 档位、稳定 ≥20 Hz 连续采样）均已接通，加速度计/陀螺仪/磁力计/环境光/距离传感器工作正常；移掉无关传感器配置（`touch_gesture`/`max11261`/`sx932x`/`camera_vsync`）后 SLPI 深度睡眠恢复正常（~0.13 Hz / ~100%） |
+| **传感器 / SLPI** | ✅ 可用 | `hexagonrpcd` + `libssc` + `iio-sensor-proxy` 与 Phonewave `steinerd`（修复跳过 0 Hz SSC 档位、稳定 ≥20 Hz 连续采样）均已接通，加速度计/陀螺仪/磁力计/环境光/距离传感器工作正常；后置 **ST VD6281** 6 通道多光谱传感器（补丁 `0026`，IIO 按需单次采样 + 500ms 自动断电）可通过 `blueline-spectral` 或控制中心读取 R/G/B/IR/UV 与色温；SLPI 握持挤压 Active Edge（`max11261`）为保护 91%+ 深度休眠默认关闭，提供 `blueline-active-edge` 手动开关 |
+| **NFC** | ✅ 可用 | NXP PN557（`i2c3 @ 0x28`），启用 `CONFIG_NFC_DIGITAL` 并内置纯 Python Generic Netlink 按需读卡守护（`blueline-nfc.path/service`，关闭时硬件断电零功耗；开启后支持 ISO14443-A/B / MIFARE / FeliCa / ISO15693 读 UID + 线性马达双振反馈） |
+| **Titan M 安全芯片** | ✅ 可用 | Google Citadel（`spi4 @ 0`，补丁 `0025`），暴露 `/dev/citadel0`；内置纯 Python Nugget V1 客户端 `blueline-titanm`（查询固件版本、Chip ID、Board ID、唤醒/深睡统计）并接入控制中心 |
 | **温控** | ✅ 可用 | 已补齐 6 路 PM8998 ADC 热敏分区（`xo` / `sdm-skin` / `quiet` / `pa` / `pmi` / `usbc`） |
 | **休眠 (`s2idle`)** | ✅ 可用 | 高通 PSCI 固件不提供 `deep` (S3)，系统走 `s2idle` + `CXSD`/`AOSD`。修完 UFS/GDSC/`clk-rpmh`/`MM1`/`ALC` 后，`7.43s` `s2idle` 实测 `qcom_stats` `cxsd` **91.8%**（`6.82s` / 24 次）、`aosd` **91.4%**（`6.79s` / 24 次），干净唤醒无看门狗 |
 | **USB-C 视频输出** | ❌ 硬件不支持 | Pixel 3 物理上未接通 DP Alt Mode，无法直接转接 HDMI/DP |
@@ -82,7 +84,7 @@ sudo mount -o ro /dev/disk/by-partlabel/modem_a /mnt/modem
 
 ## 目录速览
 
-* `kernel/`：内核构建脚本、`config-sdm845.aarch64`、`debian-blueline.fragment` 和 `patches/0001..0016`
+* `kernel/`：内核构建脚本、`config-sdm845.aarch64`、`debian-blueline.fragment` 和 `patches/0001..0026`
 * `apps/`：原生 Denial GPUI 小工具源码（`blueline-power`、`blueline-ota`）
 * `packaging/`：Denial/Phonewave 应用与 Droidloom 的 Debian 打包脚本及本地补丁
 * `rootfs/`：`build-rootfs.sh`、`pack-bootimg.sh`、`pack-overlay-deb.sh` 及 `overlay/`（systemd 服务、调度/IRQ 调优、sleep 钩子、UCM2、`/etc/braun` 相机配置、OTA apply 脚本）

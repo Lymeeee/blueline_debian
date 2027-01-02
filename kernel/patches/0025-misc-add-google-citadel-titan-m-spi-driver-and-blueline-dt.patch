@@ -1,0 +1,626 @@
+From 5909c52f7e6971a74ba66af3d2dca77a3208f8f1 Mon Sep 17 00:00:00 2001
+From: dev <dev@local>
+Date: Sat, 2 Jan 2027 16:52:08 +0800
+Subject: [PATCH] misc: add Google Citadel (Titan M) SPI driver and enable on
+ Pixel 3
+
+Port Google's Citadel (Titan M) SPI TPM datagram transport driver to
+mainline Linux 7.x and enable the chip on &spi4 (QUPv3 SE4) in
+sdm845-google-common.dtsi.
+
+Exposes /dev/citadel0 for Nugget OS V1 host transactions while leaving
+Titan M untouched across boot (ctdl-rst kept deasserted) and avoiding
+wake IRQs that could interfere with s2idle deep sleep.
+---
+ .../boot/dts/qcom/sdm845-google-common.dtsi   |  32 ++
+ drivers/misc/Kconfig                          |  12 +
+ drivers/misc/Makefile                         |   1 +
+ drivers/misc/citadel-spi.c                    | 482 ++++++++++++++++++
+ include/uapi/linux/citadel.h                  |  24 +
+ 5 files changed, 551 insertions(+)
+ create mode 100644 drivers/misc/citadel-spi.c
+ create mode 100644 include/uapi/linux/citadel.h
+
+diff --git a/arch/arm64/boot/dts/qcom/sdm845-google-common.dtsi b/arch/arm64/boot/dts/qcom/sdm845-google-common.dtsi
+index 4e4a9a1..0e1745a 100644
+--- a/arch/arm64/boot/dts/qcom/sdm845-google-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sdm845-google-common.dtsi
+@@ -1099,6 +1099,22 @@
+ 	};
+ };
+ 
++&spi4 {
++	status = "okay";
++
++	citadel@0 {
++		compatible = "google,citadel";
++		reg = <0>;
++		spi-max-frequency = <1200000>;
++
++		ctdl-ap-irq-gpios = <&tlmm 129 GPIO_ACTIVE_HIGH>;
++		ctdl-rst-gpios = <&pmi8998_gpios 12 GPIO_ACTIVE_HIGH>;
++
++		pinctrl-names = "default";
++		pinctrl-0 = <&ctdl_ap_irq &ap_ctdl_irq>;
++	};
++};
++
+ &tlmm {
+ 	gpio-reserved-ranges = < 0 4>, /* SPI (Intel MNH Pixel Visual Core) */
+ 			       <81 4>; /* SPI (most likely Fingerprint Cards FPC1075) */
+@@ -1222,6 +1238,22 @@
+ 		drive-strength = <2>;
+ 		bias-pull-up;
+ 	};
++
++	ctdl_ap_irq: ctdl-ap-irq-state {
++		pins = "gpio129";
++		function = "gpio";
++		drive-strength = <2>;
++		input-enable;
++		bias-disable;
++	};
++
++	ap_ctdl_irq: ap-ctdl-irq-state {
++		pins = "gpio135";
++		function = "gpio";
++		drive-strength = <2>;
++		bias-pull-down;
++		output-high;
++	};
+ };
+ 
+ &uart6 {
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 7364931..a2bc834 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -568,6 +568,18 @@ config MCHP_LAN966X_PCI
+ 	    - lan966x-miim (MDIO_MSCC_MIIM)
+ 	    - lan966x-switch (LAN966X_SWITCH)
+ 
++config GOOGLE_CITADEL
++	tristate "Google Citadel (Titan M) SPI TPM transport driver"
++	depends on SPI
++	help
++	  Say Y or M here to enable the SPI transport driver for Google's
++	  Citadel (Titan M) discrete security chip as found on Google Pixel 3
++	  (blueline) devices. Exposes /dev/citadel0 for Nugget OS datagram
++	  transactions.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called citadel-spi.
++
+ source "drivers/misc/c2port/Kconfig"
+ source "drivers/misc/eeprom/Kconfig"
+ source "drivers/misc/cb710/Kconfig"
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index e8d8d5d..578a695 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -71,3 +71,4 @@ obj-y				+= keba/
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
+ obj-$(CONFIG_INTEL_SSEI)	+= issei/
++obj-$(CONFIG_GOOGLE_CITADEL)	+= citadel-spi.o
+diff --git a/drivers/misc/citadel-spi.c b/drivers/misc/citadel-spi.c
+new file mode 100644
+index 0000000..d0357b4
+--- /dev/null
++++ b/drivers/misc/citadel-spi.c
+@@ -0,0 +1,482 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Google Citadel (Titan M) SPI transport driver
++ *
++ * Copyright (C) 2017 Fernando Lugo <flugo@google.com>
++ * Modernized for mainline Linux 7.x on Google Pixel 3 (blueline).
++ */
++
++#include <linux/atomic.h>
++#include <linux/cdev.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/fs.h>
++#include <linux/gpio/consumer.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/ioctl.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/poll.h>
++#include <linux/slab.h>
++#include <linux/spi/spi.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
++#include <uapi/linux/citadel.h>
++
++#define CITADEL_TPM_READ	0x80000000U
++
++#define MAX_DATA_SIZE		2044
++#define CITADEL_MAX_DEVICES	4
++#define CITADEL_TPM_TIMEOUT_MS	10
++
++struct citadel_data {
++	dev_t			devt;
++	struct cdev		cdev;
++	struct spi_device	*spi;
++	struct gpio_desc	*ctdl_ap_irq;
++	struct gpio_desc	*ctdl_rst;
++	wait_queue_head_t	waitq;
++	atomic_t		users;
++	void			*tx_buf;
++	void			*rx_buf;
++};
++
++static struct class *citadel_class;
++static dev_t citadel_devt;
++
++static int citadel_wait_cmd_done(struct citadel_data *citadel)
++{
++	struct spi_device *spi = citadel->spi;
++	struct spi_message m;
++	int ret;
++	unsigned long to = jiffies + 1 +
++		msecs_to_jiffies(CITADEL_TPM_TIMEOUT_MS);
++	struct spi_transfer spi_xfer = {
++		.rx_buf = citadel->rx_buf,
++		.len = 1,
++		.cs_change = 1,
++	};
++	u8 *val = citadel->rx_buf;
++
++	/*
++	 * After sending the 4-byte command on MOSI, poll MISO until bit 0 is
++	 * set (0x01). While awake and busy, Citadel returns 0x00. If asleep it
++	 * may return 0x5A; if rebooting, 0xFF or 0xDF -> return -EAGAIN so
++	 * userland retries after a short delay.
++	 */
++	do {
++		if (time_after(jiffies, to)) {
++			dev_warn(&spi->dev, "Citadel SPI timed out\n");
++			return -EBUSY;
++		}
++		spi_message_init(&m);
++		spi_message_add_tail(&spi_xfer, &m);
++		ret = spi_sync_locked(spi, &m);
++		if (ret)
++			return ret;
++	} while (!*val);
++
++	return (*val & 0x01) ? 0 : -EAGAIN;
++}
++
++static int citadel_tpm_datagram(struct citadel_data *citadel,
++				struct citadel_ioc_tpm_datagram *dg)
++{
++	bool is_read;
++	bool citadel_is_awake;
++	bool ignore_result = false;
++	int ret;
++	struct spi_device *spi = citadel->spi;
++	struct spi_message m;
++	struct spi_transfer spi_xfer = {
++		.tx_buf = citadel->tx_buf,
++		.rx_buf = citadel->rx_buf,
++		.len = 4,
++		.cs_change = 1,
++	};
++	__be32 *command = citadel->tx_buf;
++	__be32 *response = citadel->rx_buf;
++
++	is_read = (dg->command & CITADEL_TPM_READ) != 0;
++
++	spi_bus_lock(spi->controller);
++
++	*command = cpu_to_be32(dg->command);
++
++	spi_message_init(&m);
++	spi_message_add_tail(&spi_xfer, &m);
++
++	ret = spi_sync_locked(spi, &m);
++	if (ret)
++		goto exit;
++
++	/*
++	 * When awake and idle in TPM wait mode, Citadel shifts out
++	 * 0xDF 0xDF 0xDF 0xDE during the 4-byte command phase.
++	 */
++	citadel_is_awake = (*response == cpu_to_be32(0xdfdfdfde));
++
++	if (citadel_is_awake) {
++		ret = citadel_wait_cmd_done(citadel);
++		if (ret)
++			citadel_is_awake = false;
++	}
++
++	if (!dg->len || !citadel_is_awake) {
++		/* Transfer one throwaway byte with cs_change=0 to deassert CS */
++		is_read = true;
++		dg->len = 1;
++		ignore_result = true;
++	}
++
++	spi_xfer.cs_change = 0;
++	spi_xfer.len = dg->len;
++	if (is_read) {
++		spi_xfer.rx_buf = citadel->rx_buf;
++		spi_xfer.tx_buf = NULL;
++	} else {
++		spi_xfer.rx_buf = NULL;
++		spi_xfer.tx_buf = citadel->tx_buf;
++
++		if (copy_from_user(citadel->tx_buf,
++				   u64_to_user_ptr(dg->buf), dg->len)) {
++			ret = -EFAULT;
++			goto exit;
++		}
++	}
++
++	spi_message_init(&m);
++	spi_message_add_tail(&spi_xfer, &m);
++	ret = spi_sync_locked(spi, &m);
++	if (ret)
++		goto exit;
++
++	if (!citadel_is_awake)
++		ret = -EAGAIN;
++
++	if (ignore_result)
++		goto exit;
++
++	if (is_read && copy_to_user(u64_to_user_ptr(dg->buf),
++				    citadel->rx_buf, dg->len))
++		ret = -EFAULT;
++
++exit:
++	spi_bus_unlock(spi->controller);
++	return ret;
++}
++
++static int citadel_reset(struct citadel_data *citadel)
++{
++	struct spi_device *spi = citadel->spi;
++
++	if (!citadel->ctdl_rst)
++		return -ENODEV;
++
++	spi_bus_lock(spi->controller);
++
++	/* Assert reset for at least 3ms; 10ms is safe */
++	gpiod_set_value_cansleep(citadel->ctdl_rst, 1);
++	msleep(10);
++
++	/* Clear reset and wait for Citadel firmware to boot */
++	gpiod_set_value_cansleep(citadel->ctdl_rst, 0);
++	msleep(100);
++
++	spi_bus_unlock(spi->controller);
++	return 0;
++}
++
++static long citadel_ioctl(struct file *filp, unsigned int cmd,
++			  unsigned long arg)
++{
++	struct citadel_data *citadel = filp->private_data;
++	struct citadel_ioc_tpm_datagram dg;
++
++	if (_IOC_TYPE(cmd) != CITADEL_IOC_MAGIC)
++		return -ENOTTY;
++
++	switch (cmd) {
++	case CITADEL_IOC_TPM_DATAGRAM:
++		if (_IOC_SIZE(cmd) != sizeof(dg))
++			return -EINVAL;
++
++		if (copy_from_user(&dg, (void __user *)arg, sizeof(dg)))
++			return -EFAULT;
++
++		if (dg.len > MAX_DATA_SIZE)
++			return -E2BIG;
++
++		return citadel_tpm_datagram(citadel, &dg);
++	case CITADEL_IOC_RESET:
++		return citadel_reset(citadel);
++	default:
++		return -EINVAL;
++	}
++}
++
++static ssize_t citadel_read(struct file *filp, char __user *buf,
++			    size_t count, loff_t *f_pos)
++{
++	int ret;
++	size_t c = 0;
++	size_t len;
++	struct citadel_data *citadel = filp->private_data;
++
++	while (count) {
++		len = min_t(size_t, count, MAX_DATA_SIZE);
++		ret = spi_read(citadel->spi, citadel->rx_buf, len);
++		if (ret)
++			return ret;
++		if (copy_to_user(buf + c, citadel->rx_buf, len))
++			return -EFAULT;
++		c += len;
++		count -= len;
++	}
++
++	return c;
++}
++
++static ssize_t citadel_write(struct file *filp, const char __user *buf,
++			     size_t count, loff_t *f_pos)
++{
++	int ret;
++	size_t c = 0;
++	size_t len;
++	struct citadel_data *citadel = filp->private_data;
++
++	while (count) {
++		len = min_t(size_t, count, MAX_DATA_SIZE);
++		if (copy_from_user(citadel->tx_buf, buf + c, len))
++			return -EFAULT;
++		ret = spi_write(citadel->spi, citadel->tx_buf, len);
++		if (ret)
++			return ret;
++		c += len;
++		count -= len;
++	}
++
++	return c;
++}
++
++static int citadel_open(struct inode *inode, struct file *filp)
++{
++	struct citadel_data *citadel;
++
++	citadel = container_of(inode->i_cdev, struct citadel_data, cdev);
++
++	if (!atomic_add_unless(&citadel->users, 1, 1))
++		return -EBUSY;
++
++	filp->private_data = citadel;
++	return nonseekable_open(inode, filp);
++}
++
++static __poll_t citadel_poll(struct file *filp, poll_table *wait)
++{
++	struct citadel_data *citadel = filp->private_data;
++
++	poll_wait(filp, &citadel->waitq, wait);
++	if (citadel->ctdl_ap_irq && gpiod_get_value_cansleep(citadel->ctdl_ap_irq))
++		return EPOLLIN | EPOLLRDNORM;
++
++	return 0;
++}
++
++static int citadel_release(struct inode *inode, struct file *filp)
++{
++	struct citadel_data *citadel = filp->private_data;
++
++	atomic_dec(&citadel->users);
++	return 0;
++}
++
++static const struct file_operations citadel_fops = {
++	.owner		= THIS_MODULE,
++	.write		= citadel_write,
++	.read		= citadel_read,
++	.open		= citadel_open,
++	.poll		= citadel_poll,
++	.release	= citadel_release,
++	.unlocked_ioctl	= citadel_ioctl,
++	.llseek		= noop_llseek,
++};
++
++static irqreturn_t citadel_irq_handler(int irq, void *handle)
++{
++	struct citadel_data *citadel = handle;
++
++	wake_up_interruptible(&citadel->waitq);
++	return IRQ_HANDLED;
++}
++
++static int citadel_probe(struct spi_device *spi)
++{
++	struct device *dev;
++	struct citadel_data *citadel;
++	int ret, irq;
++	dev_t devt;
++	u32 minor;
++
++	minor = spi_get_chipselect(spi, 0);
++	if (minor >= CITADEL_MAX_DEVICES) {
++		dev_err(&spi->dev, "minor %u out of boundaries\n", minor);
++		return -ENXIO;
++	}
++
++	citadel = kzalloc(sizeof(*citadel), GFP_KERNEL);
++	if (!citadel)
++		return -ENOMEM;
++
++	citadel->tx_buf = (void *)__get_free_pages(GFP_KERNEL,
++						   get_order(MAX_DATA_SIZE));
++	citadel->rx_buf = (void *)__get_free_pages(GFP_KERNEL,
++						   get_order(MAX_DATA_SIZE));
++	if (!citadel->tx_buf || !citadel->rx_buf) {
++		ret = -ENOMEM;
++		goto free_citadel;
++	}
++
++	init_waitqueue_head(&citadel->waitq);
++	atomic_set(&citadel->users, 0);
++	citadel->spi = spi;
++	devt = MKDEV(MAJOR(citadel_devt), minor);
++	citadel->devt = devt;
++	spi_set_drvdata(spi, citadel);
++
++	citadel->ctdl_ap_irq = devm_gpiod_get_optional(&spi->dev, "ctdl-ap-irq",
++						       GPIOD_IN);
++	if (IS_ERR(citadel->ctdl_ap_irq)) {
++		ret = dev_err_probe(&spi->dev, PTR_ERR(citadel->ctdl_ap_irq),
++				    "failed to get ctdl-ap-irq gpio\n");
++		goto free_citadel;
++	}
++
++	if (citadel->ctdl_ap_irq) {
++		irq = gpiod_to_irq(citadel->ctdl_ap_irq);
++		if (irq >= 0) {
++			ret = devm_request_irq(&spi->dev, irq,
++					       citadel_irq_handler,
++					       IRQF_TRIGGER_RISING | IRQF_ONESHOT,
++					       dev_name(&spi->dev), citadel);
++			if (ret) {
++				dev_err(&spi->dev,
++					"failed to request ctdl-ap-irq: %d\n", ret);
++				goto free_citadel;
++			}
++		}
++	}
++
++	/* Keep reset deasserted (low) on probe; do not reset Titan M at boot */
++	citadel->ctdl_rst = devm_gpiod_get_optional(&spi->dev, "ctdl-rst",
++						    GPIOD_OUT_LOW);
++	if (IS_ERR(citadel->ctdl_rst)) {
++		ret = dev_err_probe(&spi->dev, PTR_ERR(citadel->ctdl_rst),
++				    "failed to get ctdl-rst gpio\n");
++		goto free_citadel;
++	}
++
++	cdev_init(&citadel->cdev, &citadel_fops);
++	citadel->cdev.owner = THIS_MODULE;
++	ret = cdev_add(&citadel->cdev, devt, 1);
++	if (ret)
++		goto free_citadel;
++
++	dev = device_create(citadel_class, &spi->dev, devt, NULL,
++			    "citadel%u", minor);
++	if (IS_ERR(dev)) {
++		ret = PTR_ERR(dev);
++		goto del_cdev;
++	}
++
++	dev_info(&spi->dev, "Google Citadel (Titan M) ready at /dev/citadel%u\n",
++		 minor);
++	return 0;
++
++del_cdev:
++	cdev_del(&citadel->cdev);
++free_citadel:
++	if (citadel->rx_buf)
++		free_pages((unsigned long)citadel->rx_buf,
++			   get_order(MAX_DATA_SIZE));
++	if (citadel->tx_buf)
++		free_pages((unsigned long)citadel->tx_buf,
++			   get_order(MAX_DATA_SIZE));
++	kfree(citadel);
++	return ret;
++}
++
++static void citadel_remove(struct spi_device *spi)
++{
++	struct citadel_data *citadel = spi_get_drvdata(spi);
++
++	device_destroy(citadel_class, citadel->devt);
++	cdev_del(&citadel->cdev);
++	free_pages((unsigned long)citadel->rx_buf, get_order(MAX_DATA_SIZE));
++	free_pages((unsigned long)citadel->tx_buf, get_order(MAX_DATA_SIZE));
++	kfree(citadel);
++}
++
++static const struct of_device_id citadel_dt_ids[] = {
++	{ .compatible = "google,citadel" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, citadel_dt_ids);
++
++static const struct spi_device_id citadel_id_table[] = {
++	{ "citadel", 0 },
++	{}
++};
++MODULE_DEVICE_TABLE(spi, citadel_id_table);
++
++static struct spi_driver citadel_spi_driver = {
++	.driver = {
++		.name		= "citadel",
++		.of_match_table	= citadel_dt_ids,
++	},
++	.id_table	= citadel_id_table,
++	.probe		= citadel_probe,
++	.remove		= citadel_remove,
++};
++
++static int __init citadel_init(void)
++{
++	int ret;
++
++	ret = alloc_chrdev_region(&citadel_devt, 0, CITADEL_MAX_DEVICES,
++				  "citadel");
++	if (ret) {
++		pr_err("%s: failed to alloc cdev region %d\n", __func__, ret);
++		return ret;
++	}
++
++	citadel_class = class_create("citadel");
++	if (IS_ERR(citadel_class)) {
++		ret = PTR_ERR(citadel_class);
++		unregister_chrdev_region(citadel_devt, CITADEL_MAX_DEVICES);
++		return ret;
++	}
++
++	ret = spi_register_driver(&citadel_spi_driver);
++	if (ret < 0) {
++		class_destroy(citadel_class);
++		unregister_chrdev_region(citadel_devt, CITADEL_MAX_DEVICES);
++	}
++	return ret;
++}
++
++static void __exit citadel_exit(void)
++{
++	spi_unregister_driver(&citadel_spi_driver);
++	class_destroy(citadel_class);
++	unregister_chrdev_region(citadel_devt, CITADEL_MAX_DEVICES);
++}
++
++module_init(citadel_init);
++module_exit(citadel_exit);
++
++MODULE_AUTHOR("Fernando Lugo <flugo@google.com>");
++MODULE_DESCRIPTION("Google Citadel (Titan M) SPI TPM transport driver");
++MODULE_LICENSE("GPL");
+diff --git a/include/uapi/linux/citadel.h b/include/uapi/linux/citadel.h
+new file mode 100644
+index 0000000..c051802
+--- /dev/null
++++ b/include/uapi/linux/citadel.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++/*
++ * Copyright (C) 2017 Google Inc.
++ */
++
++#ifndef _UAPI_LINUX_CITADEL_H
++#define _UAPI_LINUX_CITADEL_H
++
++#include <linux/ioctl.h>
++#include <linux/types.h>
++
++#define CITADEL_IOC_MAGIC		'c'
++
++struct citadel_ioc_tpm_datagram {
++	__u64 buf;
++	__u32 len;
++	__u32 command;
++};
++
++#define CITADEL_IOC_TPM_DATAGRAM	_IOW(CITADEL_IOC_MAGIC, 1, \
++					     struct citadel_ioc_tpm_datagram)
++#define CITADEL_IOC_RESET		_IO(CITADEL_IOC_MAGIC, 2)
++
++#endif /* _UAPI_LINUX_CITADEL_H */
+-- 
+2.98.0
+

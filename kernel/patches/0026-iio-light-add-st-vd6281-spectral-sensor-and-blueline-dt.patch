@@ -1,0 +1,777 @@
+From ef112d35221f9af73f7228ff7ac9795001dc57ba Mon Sep 17 00:00:00 2001
+From: dev <dev@local>
+Date: Sat, 2 Jan 2027 16:52:43 +0800
+Subject: [PATCH] iio: light: add ST VD6281 6-channel spectral sensor and
+ enable on Pixel 3
+
+Add a clean mainline-style IIO driver for the STMicroelectronics VD6281
+rear multispectral sensor (Red, Green, Blue, UV, IR, Clear) wired on
+&cci_i2c0 @ 0x20 (vdd = vreg_lvs1_1p8) on Google Pixel 3.
+
+Measurements run on-demand in single-shot mode with a 150ms coherent
+6-channel cache and 500ms runtime PM autosuspend, keeping vreg_lvs1_1p8
+and the sensor completely powered off when idle.
+---
+ .../boot/dts/qcom/sdm845-google-common.dtsi   |   7 +
+ drivers/iio/light/Kconfig                     |  12 +
+ drivers/iio/light/Makefile                    |   1 +
+ drivers/iio/light/vd6281.c                    | 695 ++++++++++++++++++
+ 4 files changed, 715 insertions(+)
+ create mode 100644 drivers/iio/light/vd6281.c
+
+diff --git a/arch/arm64/boot/dts/qcom/sdm845-google-common.dtsi b/arch/arm64/boot/dts/qcom/sdm845-google-common.dtsi
+index 0e1745a..8160416 100644
+--- a/arch/arm64/boot/dts/qcom/sdm845-google-common.dtsi
++++ b/arch/arm64/boot/dts/qcom/sdm845-google-common.dtsi
+@@ -598,6 +598,13 @@
+ 
+ 	/* VCM EEPROM @73 */
+ 
++	spectral@20 {
++		compatible = "st,vd6281";
++		reg = <0x20>;
++
++		vdd-supply = <&vreg_lvs1_1p8>;
++	};
++
+ 	rear_cam_ois: camera-ois@3e {
+ 		compatible = "onnn,lc898123f40";
+ 		reg = <0x3e>;
+diff --git a/drivers/iio/light/Kconfig b/drivers/iio/light/Kconfig
+index f23bbce..75d6ffb 100644
+--- a/drivers/iio/light/Kconfig
++++ b/drivers/iio/light/Kconfig
+@@ -786,6 +786,18 @@ config VEML6075
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called veml6075.
+ 
++config VD6281
++	tristate "STMicroelectronics VD6281 6-channel spectral light sensor"
++	depends on I2C
++	select REGMAP_I2C
++	help
++	  Say Y or M here if you want to build an IIO driver for the
++	  STMicroelectronics VD6281 6-channel (Red, Green, Blue, UV, IR, Clear)
++	  multispectral ambient light sensor found on Google Pixel 3.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called vd6281.
++
+ config VL6180
+ 	tristate "VL6180 ALS, range and proximity sensor"
+ 	depends on I2C
+diff --git a/drivers/iio/light/Makefile b/drivers/iio/light/Makefile
+index 64e354c..d4f53af 100644
+--- a/drivers/iio/light/Makefile
++++ b/drivers/iio/light/Makefile
+@@ -72,5 +72,6 @@ obj-$(CONFIG_VEML6040)		+= veml6040.o
+ obj-$(CONFIG_VEML6046X00)	+= veml6046x00.o
+ obj-$(CONFIG_VEML6070)		+= veml6070.o
+ obj-$(CONFIG_VEML6075)		+= veml6075.o
++obj-$(CONFIG_VD6281)		+= vd6281.o
+ obj-$(CONFIG_VL6180)		+= vl6180.o
+ obj-$(CONFIG_ZOPT2201)		+= zopt2201.o
+diff --git a/drivers/iio/light/vd6281.c b/drivers/iio/light/vd6281.c
+new file mode 100644
+index 0000000..16b663f
+--- /dev/null
++++ b/drivers/iio/light/vd6281.c
+@@ -0,0 +1,695 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * STMicroelectronics VD6281 6-channel multispectral ambient light sensor
++ *
++ * Exposes Red, Green, Blue, UV, IR, and Clear intensity channels via IIO
++ * using on-demand single-shot measurements with runtime PM autosuspend so the
++ * sensor draws zero power when idle.
++ */
++
++#include <linux/bitops.h>
++#include <linux/bitrev.h>
++#include <linux/delay.h>
++#include <linux/err.h>
++#include <linux/i2c.h>
++#include <linux/iio/iio.h>
++#include <linux/iio/sysfs.h>
++#include <linux/jiffies.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/pm_runtime.h>
++#include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
++
++#define VD6281_REG_DEVICE_ID		0x00
++#define VD6281_REG_REVISION_ID		0x01
++#define VD6281_REG_IRQ_CTRL_ST		0x02
++#define VD6281_REG_ALS_CTRL		0x03
++#define VD6281_ALS_START		BIT(0)
++
++#define VD6281_REG_CH_MM(c)		(0x06 + 4 * (c))
++
++#define VD6281_REG_EXPOSURE_M		0x1d
++#define VD6281_REG_EXPOSURE_L		0x1e
++#define VD6281_REG_CH_VREF(c)		(0x25 + (c))
++
++#define VD6281_REG_AC_EN		0x2d
++#define VD6281_REG_DC_EN		0x2e
++#define VD6281_REG_AC_CLAMP_EN		0x2f
++#define VD6281_REG_DC_CLAMP_EN		0x30
++#define VD6281_REG_AC_PEDESTAL		0x32
++
++#define VD6281_REG_OSC10M		0x3d
++#define VD6281_REG_OSC10M_TRIM_M	0x3e
++#define VD6281_REG_OSC10M_TRIM_L	0x3f
++#define VD6281_REG_OSC50K_TRIM		0x40
++
++#define VD6281_REG_OTP_CTRL1		0x58
++#define VD6281_REG_OTP_STATUS		0x5a
++#define VD6281_OTP_DATA_READY		(BIT(1) | BIT(3))
++#define VD6281_REG_OTP_BANK_0		0x5b
++#define VD6281_REG_OTP_BANK_1		0x63
++
++#define VD6281_REG_SEL_PD(c)		(0x6b + (c))
++#define VD6281_REG_SPARE_1		0x72
++#define VD6281_REG_GLOBAL_RESET		0xfe
++
++#define VD6281_CHIP_ID			0x70
++#define VD6281_NUM_CHANNELS		6
++#define VD6281_EXPOSURE_STEP_US		1600U
++#define VD6281_EXPOSURE_MAX_STEPS	0x3ffU
++#define VD6281_DEFAULT_EXPOSURE_US	80000U
++#define VD6281_DEFAULT_GAIN_IDX		5 /* 10.0x */
++
++#define VD6281_DEFAULT_HF_TRIM		0x0e3
++#define VD6281_DEFAULT_LF_TRIM		0x07
++#define VD6281_DEFAULT_OTP_GAIN		0x80
++#define VD6281_OTP_V1			0x7
++#define VD6281_OTP_V2			0x6
++
++#define VD6281_AUTOSUSPEND_MS		500
++#define VD6281_CACHE_MS			150
++
++struct vd6281_gain_entry {
++	int val;
++	int val2;
++};
++
++/*
++ * VD6281 analog gain steps indexed by (VREF register value - 1).
++ * Higher index = lower analog gain.
++ */
++static const struct vd6281_gain_entry vd6281_gains[] = {
++	{ 66, 670000 },
++	{ 50,      0 },
++	{ 33, 330000 },
++	{ 25,      0 },
++	{ 16, 670000 },
++	{ 10,      0 },
++	{  7, 140000 },
++	{  5,      0 },
++	{  3, 330000 },
++	{  2, 500000 },
++	{  1, 670000 },
++	{  1, 250000 },
++	{  1,      0 },
++	{  0, 830000 },
++	{  0, 710000 },
++};
++
++static const u8 vd6281_pd_select[VD6281_NUM_CHANNELS] = {
++	0x07, 0x07, 0x07, 0x1f, 0x0f, 0x1f,
++};
++
++struct vd6281_data {
++	struct device *dev;
++	struct regmap *regmap;
++	struct regulator *vdd;
++	struct mutex lock;
++	bool powered;
++	bool otp_loaded;
++	bool config_dirty;
++	u8 revision_id;
++	u16 hf_trim;
++	u8 lf_trim;
++	u8 otp_gains[VD6281_NUM_CHANNELS];
++	u32 exposure_us;
++	u8 gain_idx;
++	bool cache_valid;
++	unsigned long cache_expires;
++	u32 channels[VD6281_NUM_CHANNELS];
++};
++
++static const struct regmap_config vd6281_regmap_config = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = VD6281_REG_GLOBAL_RESET,
++	.cache_type = REGCACHE_NONE,
++};
++
++static int vd6281_read_bytes(struct vd6281_data *st, u8 reg, u8 *buf, int len)
++{
++	unsigned int val;
++	int i, ret;
++
++	for (i = 0; i < len; i++) {
++		ret = regmap_read(st->regmap, reg + i, &val);
++		if (ret)
++			return ret;
++		buf[i] = val & 0xff;
++	}
++	return 0;
++}
++
++static u32 vd6281_otp_extract(const u64 otp_bits[2], int bit_start, int bit_nb)
++{
++	int bit_end = bit_start + bit_nb - 1;
++	u32 bank0 = 0, bank1 = 0, result, swapped = 0;
++	int bank1_shift = 0, i;
++
++	if (bit_start < 64) {
++		int end0 = min(63, bit_end);
++		int nb0 = end0 - bit_start + 1;
++
++		bank0 = (otp_bits[0] >> bit_start) & ((1ULL << nb0) - 1);
++		bank1_shift = nb0;
++	}
++	if (bit_end >= 64) {
++		int start1 = max(0, bit_start - 64);
++		int end1 = bit_end - 64;
++		int nb1 = end1 - start1 + 1;
++
++		bank1 = (otp_bits[1] >> start1) & ((1ULL << nb1) - 1);
++	}
++
++	result = bank0 | (bank1 << bank1_shift);
++	for (i = 0; i < bit_nb; i++) {
++		if ((result >> i) & 1U)
++			swapped |= 1U << (bit_nb - 1 - i);
++	}
++	return swapped;
++}
++
++static int vd6281_load_otp(struct vd6281_data *st)
++{
++	unsigned int status = 0;
++	u8 reg[8];
++	u64 otp_bits[2] = { 0, 0 };
++	u32 otp_ver, val;
++	int i, ret;
++
++	st->hf_trim = VD6281_DEFAULT_HF_TRIM;
++	st->lf_trim = VD6281_DEFAULT_LF_TRIM;
++	for (i = 0; i < VD6281_NUM_CHANNELS; i++)
++		st->otp_gains[i] = VD6281_DEFAULT_OTP_GAIN;
++
++	ret = regmap_write(st->regmap, VD6281_REG_OTP_CTRL1, 0);
++	if (ret)
++		return ret;
++
++	for (i = 0; i < 100; i++) {
++		ret = regmap_read(st->regmap, VD6281_REG_OTP_STATUS, &status);
++		if (ret)
++			return ret;
++		if ((status & VD6281_OTP_DATA_READY) == VD6281_OTP_DATA_READY)
++			break;
++		usleep_range(500, 1000);
++	}
++	if ((status & VD6281_OTP_DATA_READY) != VD6281_OTP_DATA_READY)
++		return -ETIMEDOUT;
++
++	ret = vd6281_read_bytes(st, VD6281_REG_OTP_BANK_0, reg, 8);
++	if (ret)
++		return ret;
++	for (i = 0; i < 7; i++)
++		otp_bits[0] |= (u64)bitrev8(reg[i]) << (i * 8);
++	otp_bits[0] |= (u64)(bitrev8(reg[7]) >> 4) << 56;
++
++	ret = vd6281_read_bytes(st, VD6281_REG_OTP_BANK_1, reg, 8);
++	if (ret)
++		return ret;
++	reg[0] = bitrev8(reg[0]);
++	otp_bits[0] |= (u64)(reg[0] & 0x0f) << 60;
++	otp_bits[1] = reg[0] >> 4;
++	for (i = 1; i < 7; i++)
++		otp_bits[1] |= (u64)bitrev8(reg[i]) << (i * 8 - 4);
++	otp_bits[1] |= (u64)(bitrev8(reg[7]) >> 4) << 52;
++
++	otp_ver = vd6281_otp_extract(otp_bits, 113, 3);
++	if (otp_ver == VD6281_OTP_V1 || otp_ver == VD6281_OTP_V2) {
++		st->hf_trim = vd6281_otp_extract(otp_bits, 51, 9);
++		st->lf_trim = vd6281_otp_extract(otp_bits, 116, 4);
++		for (i = 0; i < VD6281_NUM_CHANNELS; i++) {
++			val = vd6281_otp_extract(otp_bits, i * 8, 8);
++			st->otp_gains[i] = val ? val : VD6281_DEFAULT_OTP_GAIN;
++		}
++	}
++
++	st->otp_loaded = true;
++	return 0;
++}
++
++static int vd6281_apply_exposure(struct vd6281_data *st)
++{
++	u32 steps = (st->exposure_us + VD6281_EXPOSURE_STEP_US / 2) /
++		    VD6281_EXPOSURE_STEP_US;
++	int ret;
++
++	steps = clamp(steps, 1U, VD6281_EXPOSURE_MAX_STEPS);
++	ret = regmap_write(st->regmap, VD6281_REG_EXPOSURE_L, steps & 0xff);
++	if (ret)
++		return ret;
++	ret = regmap_write(st->regmap, VD6281_REG_EXPOSURE_M,
++			   (steps >> 8) & 0x03);
++	if (ret)
++		return ret;
++
++	st->exposure_us = steps * VD6281_EXPOSURE_STEP_US;
++	return 0;
++}
++
++static int vd6281_apply_gain(struct vd6281_data *st)
++{
++	int c, ret;
++
++	for (c = 0; c < VD6281_NUM_CHANNELS; c++) {
++		ret = regmap_write(st->regmap, VD6281_REG_CH_VREF(c),
++				   st->gain_idx + 1);
++		if (ret)
++			return ret;
++	}
++	return 0;
++}
++
++static int vd6281_hw_init(struct vd6281_data *st)
++{
++	unsigned int id = 0, rev = 0;
++	int c, ret;
++
++	ret = regmap_read(st->regmap, VD6281_REG_DEVICE_ID, &id);
++	if (ret)
++		return ret;
++	if (id != VD6281_CHIP_ID) {
++		dev_err(st->dev, "unexpected VD6281 device id: 0x%02x\n", id);
++		return -ENODEV;
++	}
++
++	ret = regmap_read(st->regmap, VD6281_REG_REVISION_ID, &rev);
++	if (ret)
++		return ret;
++	st->revision_id = rev & 0xff;
++
++	/* Software reset */
++	ret = regmap_write(st->regmap, VD6281_REG_GLOBAL_RESET, 1);
++	if (ret)
++		return ret;
++	ret = regmap_write(st->regmap, VD6281_REG_GLOBAL_RESET, 0);
++	if (ret)
++		return ret;
++
++	if (!st->otp_loaded) {
++		ret = vd6281_load_otp(st);
++		if (ret) {
++			dev_warn(st->dev,
++				 "OTP read failed (%d), using defaults\n", ret);
++			st->otp_loaded = true;
++		}
++	}
++
++	/* Trim internal oscillators */
++	ret = regmap_write(st->regmap, VD6281_REG_OSC10M, 1);
++	if (ret)
++		return ret;
++	ret = regmap_write(st->regmap, VD6281_REG_OSC10M_TRIM_M,
++			   (st->hf_trim >> 8) & 0x01);
++	if (ret)
++		return ret;
++	ret = regmap_write(st->regmap, VD6281_REG_OSC10M_TRIM_L,
++			   st->hf_trim & 0xff);
++	if (ret)
++		return ret;
++	ret = regmap_write(st->regmap, VD6281_REG_OSC50K_TRIM,
++			   st->lf_trim & 0x0f);
++	if (ret)
++		return ret;
++
++	/* Enable clamps & PD-count-independent scaling */
++	ret = regmap_write(st->regmap, VD6281_REG_AC_CLAMP_EN, 0x01);
++	if (ret)
++		return ret;
++	ret = regmap_write(st->regmap, VD6281_REG_DC_CLAMP_EN, 0x1f);
++	if (ret)
++		return ret;
++	ret = regmap_write(st->regmap, VD6281_REG_SPARE_1, 0x3f);
++	if (ret)
++		return ret;
++
++	for (c = 0; c < VD6281_NUM_CHANNELS; c++) {
++		ret = regmap_write(st->regmap, VD6281_REG_SEL_PD(c),
++				   vd6281_pd_select[c]);
++		if (ret)
++			return ret;
++	}
++
++	ret = regmap_write(st->regmap, VD6281_REG_AC_PEDESTAL, 3);
++	if (ret)
++		return ret;
++
++	ret = vd6281_apply_gain(st);
++	if (ret)
++		return ret;
++
++	ret = vd6281_apply_exposure(st);
++	if (ret)
++		return ret;
++
++	st->config_dirty = false;
++	return 0;
++}
++
++static int vd6281_power_on(struct vd6281_data *st)
++{
++	int ret;
++
++	if (st->powered)
++		return 0;
++
++	ret = regulator_enable(st->vdd);
++	if (ret)
++		return ret;
++
++	usleep_range(3000, 5000);
++
++	ret = vd6281_hw_init(st);
++	if (ret) {
++		regulator_disable(st->vdd);
++		return ret;
++	}
++
++	st->powered = true;
++	return 0;
++}
++
++static void vd6281_power_off(struct vd6281_data *st)
++{
++	if (!st->powered)
++		return;
++
++	regmap_write(st->regmap, VD6281_REG_ALS_CTRL, 0);
++	regmap_write(st->regmap, VD6281_REG_DC_EN, 0);
++	regmap_write(st->regmap, VD6281_REG_AC_EN, 0);
++	regulator_disable(st->vdd);
++	st->powered = false;
++	st->cache_valid = false;
++}
++
++static int vd6281_measure_locked(struct vd6281_data *st)
++{
++	unsigned int irq_st = 0;
++	u8 buf[3];
++	u32 raw, cooked;
++	int c, tries, ret;
++
++	if (st->cache_valid && time_before(jiffies, st->cache_expires))
++		return 0;
++
++	ret = pm_runtime_resume_and_get(st->dev);
++	if (ret)
++		return ret;
++
++	if (st->config_dirty) {
++		ret = vd6281_apply_gain(st);
++		if (ret)
++			goto out_put;
++		ret = vd6281_apply_exposure(st);
++		if (ret)
++			goto out_put;
++		st->config_dirty = false;
++	}
++
++	/* Enable all 5 DC channels + channel 6 (Clear) and trigger single-shot */
++	ret = regmap_write(st->regmap, VD6281_REG_DC_EN, 0x1f);
++	if (ret)
++		goto out_put;
++	ret = regmap_write(st->regmap, VD6281_REG_AC_EN, 0x01);
++	if (ret)
++		goto out_stop;
++	ret = regmap_write(st->regmap, VD6281_REG_ALS_CTRL, VD6281_ALS_START);
++	if (ret)
++		goto out_stop;
++
++	msleep(DIV_ROUND_UP(st->exposure_us, 1000) + 8);
++
++	for (tries = 0; tries < 40; tries++) {
++		ret = regmap_read(st->regmap, VD6281_REG_IRQ_CTRL_ST, &irq_st);
++		if (ret)
++			goto out_stop;
++		if (!(irq_st & BIT(1)))
++			break;
++		msleep(5);
++	}
++	if (irq_st & BIT(1)) {
++		ret = -ETIMEDOUT;
++		goto out_stop;
++	}
++
++	for (c = 0; c < VD6281_NUM_CHANNELS; c++) {
++		ret = vd6281_read_bytes(st, VD6281_REG_CH_MM(c), buf, 3);
++		if (ret)
++			goto out_stop;
++		raw = ((u32)buf[0] << 16) | ((u32)buf[1] << 8) | buf[2];
++		cooked = (u32)(((u64)raw * st->otp_gains[c]) >> 7);
++		cooked = min(cooked, 0x00ffffffU);
++		st->channels[c] = cooked < 0x100 ? 0 : cooked;
++	}
++
++	/* Acknowledge measurement complete interrupt */
++	regmap_write(st->regmap, VD6281_REG_IRQ_CTRL_ST, 1);
++	regmap_write(st->regmap, VD6281_REG_IRQ_CTRL_ST, 0);
++
++	st->cache_valid = true;
++	st->cache_expires = jiffies + msecs_to_jiffies(VD6281_CACHE_MS);
++
++out_stop:
++	regmap_write(st->regmap, VD6281_REG_ALS_CTRL, 0);
++	regmap_write(st->regmap, VD6281_REG_DC_EN, 0);
++	regmap_write(st->regmap, VD6281_REG_AC_EN, 0);
++out_put:
++	pm_runtime_mark_last_busy(st->dev);
++	pm_runtime_put_autosuspend(st->dev);
++	return ret;
++}
++
++static int vd6281_read_raw(struct iio_dev *indio_dev,
++			   struct iio_chan_spec const *chan,
++			   int *val, int *val2, long mask)
++{
++	struct vd6281_data *st = iio_priv(indio_dev);
++	int ret;
++
++	switch (mask) {
++	case IIO_CHAN_INFO_RAW:
++		if (chan->address >= VD6281_NUM_CHANNELS)
++			return -EINVAL;
++		mutex_lock(&st->lock);
++		ret = vd6281_measure_locked(st);
++		if (!ret)
++			*val = st->channels[chan->address];
++		mutex_unlock(&st->lock);
++		return ret ? ret : IIO_VAL_INT;
++
++	case IIO_CHAN_INFO_INT_TIME:
++		mutex_lock(&st->lock);
++		*val = st->exposure_us / 1000000U;
++		*val2 = st->exposure_us % 1000000U;
++		mutex_unlock(&st->lock);
++		return IIO_VAL_INT_PLUS_MICRO;
++
++	case IIO_CHAN_INFO_HARDWAREGAIN:
++		mutex_lock(&st->lock);
++		*val = vd6281_gains[st->gain_idx].val;
++		*val2 = vd6281_gains[st->gain_idx].val2;
++		mutex_unlock(&st->lock);
++		return IIO_VAL_INT_PLUS_MICRO;
++
++	default:
++		return -EINVAL;
++	}
++}
++
++static int vd6281_write_raw(struct iio_dev *indio_dev,
++			    struct iio_chan_spec const *chan,
++			    int val, int val2, long mask)
++{
++	struct vd6281_data *st = iio_priv(indio_dev);
++
++	switch (mask) {
++	case IIO_CHAN_INFO_INT_TIME: {
++		s64 us = (s64)val * 1000000LL + val2;
++
++		if (us < VD6281_EXPOSURE_STEP_US ||
++		    us > (s64)VD6281_EXPOSURE_STEP_US * VD6281_EXPOSURE_MAX_STEPS)
++			return -EINVAL;
++
++		mutex_lock(&st->lock);
++		st->exposure_us = (u32)us;
++		st->cache_valid = false;
++		st->config_dirty = true;
++		mutex_unlock(&st->lock);
++		return 0;
++	}
++
++	case IIO_CHAN_INFO_HARDWAREGAIN: {
++		s64 req = (s64)val * 1000000LL + val2;
++		s64 best_diff = S64_MAX;
++		int i, best = st->gain_idx;
++
++		if (req <= 0)
++			return -EINVAL;
++
++		for (i = 0; i < ARRAY_SIZE(vd6281_gains); i++) {
++			s64 cur = (s64)vd6281_gains[i].val * 1000000LL +
++				  vd6281_gains[i].val2;
++			s64 diff = abs(cur - req);
++
++			if (diff < best_diff) {
++				best_diff = diff;
++				best = i;
++			}
++		}
++
++		mutex_lock(&st->lock);
++		st->gain_idx = best;
++		st->cache_valid = false;
++		st->config_dirty = true;
++		mutex_unlock(&st->lock);
++		return 0;
++	}
++
++	default:
++		return -EINVAL;
++	}
++}
++
++#define VD6281_CHANNEL(_idx, _mod) {					\
++	.type = IIO_INTENSITY,						\
++	.modified = 1,							\
++	.channel2 = (_mod),						\
++	.address = (_idx),						\
++	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),			\
++	.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_INT_TIME) |	\
++				   BIT(IIO_CHAN_INFO_HARDWAREGAIN),	\
++}
++
++static const struct iio_chan_spec vd6281_channels[] = {
++	VD6281_CHANNEL(0, IIO_MOD_LIGHT_RED),
++	VD6281_CHANNEL(1, IIO_MOD_LIGHT_GREEN),
++	VD6281_CHANNEL(2, IIO_MOD_LIGHT_BLUE),
++	VD6281_CHANNEL(3, IIO_MOD_LIGHT_UV),
++	VD6281_CHANNEL(4, IIO_MOD_LIGHT_IR),
++	VD6281_CHANNEL(5, IIO_MOD_LIGHT_CLEAR),
++};
++
++static const struct iio_info vd6281_iio_info = {
++	.read_raw = vd6281_read_raw,
++	.write_raw = vd6281_write_raw,
++};
++
++static int vd6281_runtime_suspend(struct device *dev)
++{
++	struct vd6281_data *st = dev_get_drvdata(dev);
++
++	vd6281_power_off(st);
++	return 0;
++}
++
++static int vd6281_runtime_resume(struct device *dev)
++{
++	struct vd6281_data *st = dev_get_drvdata(dev);
++
++	return vd6281_power_on(st);
++}
++
++static DEFINE_RUNTIME_DEV_PM_OPS(vd6281_pm_ops,
++				 vd6281_runtime_suspend,
++				 vd6281_runtime_resume,
++				 NULL);
++
++static void vd6281_power_off_action(void *data)
++{
++	struct vd6281_data *st = data;
++
++	vd6281_power_off(st);
++}
++
++static int vd6281_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct iio_dev *indio_dev;
++	struct vd6281_data *st;
++	int ret;
++
++	indio_dev = devm_iio_device_alloc(dev, sizeof(*st));
++	if (!indio_dev)
++		return -ENOMEM;
++
++	st = iio_priv(indio_dev);
++	st->dev = dev;
++	st->exposure_us = VD6281_DEFAULT_EXPOSURE_US;
++	st->gain_idx = VD6281_DEFAULT_GAIN_IDX;
++	mutex_init(&st->lock);
++	i2c_set_clientdata(client, st);
++
++	st->regmap = devm_regmap_init_i2c(client, &vd6281_regmap_config);
++	if (IS_ERR(st->regmap))
++		return PTR_ERR(st->regmap);
++
++	st->vdd = devm_regulator_get(dev, "vdd");
++	if (IS_ERR(st->vdd))
++		return dev_err_probe(dev, PTR_ERR(st->vdd),
++				     "failed to get vdd supply\n");
++
++	ret = vd6281_power_on(st);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to initialize VD6281\n");
++
++	ret = devm_add_action_or_reset(dev, vd6281_power_off_action, st);
++	if (ret)
++		return ret;
++
++	indio_dev->name = "vd6281";
++	indio_dev->info = &vd6281_iio_info;
++	indio_dev->modes = INDIO_DIRECT_MODE;
++	indio_dev->channels = vd6281_channels;
++	indio_dev->num_channels = ARRAY_SIZE(vd6281_channels);
++
++	pm_runtime_set_active(dev);
++	pm_runtime_get_noresume(dev);
++	pm_runtime_set_autosuspend_delay(dev, VD6281_AUTOSUSPEND_MS);
++	pm_runtime_use_autosuspend(dev);
++	ret = devm_pm_runtime_enable(dev);
++	if (ret) {
++		pm_runtime_put_noidle(dev);
++		return ret;
++	}
++
++	ret = devm_iio_device_register(dev, indio_dev);
++	if (ret) {
++		pm_runtime_put_noidle(dev);
++		return ret;
++	}
++
++	dev_info(dev, "ST VD6281 multispectral sensor rev 0x%02x ready\n",
++		 st->revision_id);
++
++	pm_runtime_mark_last_busy(dev);
++	pm_runtime_put_autosuspend(dev);
++	return 0;
++}
++
++static const struct of_device_id vd6281_of_match[] = {
++	{ .compatible = "st,vd6281" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, vd6281_of_match);
++
++static const struct i2c_device_id vd6281_id[] = {
++	{ "vd6281" },
++	{}
++};
++MODULE_DEVICE_TABLE(i2c, vd6281_id);
++
++static struct i2c_driver vd6281_driver = {
++	.driver = {
++		.name = "vd6281",
++		.of_match_table = vd6281_of_match,
++		.pm = pm_ptr(&vd6281_pm_ops),
++	},
++	.probe = vd6281_probe,
++	.id_table = vd6281_id,
++};
++module_i2c_driver(vd6281_driver);
++
++MODULE_DESCRIPTION("STMicroelectronics VD6281 6-channel spectral sensor driver");
++MODULE_LICENSE("GPL");
+-- 
+2.98.0
+
